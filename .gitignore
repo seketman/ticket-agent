@@ -1,0 +1,23 @@
+# Local configuration with real values (never commit)
+/config.local.json
+*.local.json
+
+# Runtime state: per-owner database, worktrees, logs and artifacts
+/data/
+
+# Secrets
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+
+# Node
+node_modules/
+/dist/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
