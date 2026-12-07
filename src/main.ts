@@ -5,7 +5,6 @@ import { parseArgs } from 'node:util';
 import { defaultConfigPath, loadConfig } from './config/load.js';
 import { warnIfHooksMissing } from './core/hooksCheck.js';
 import { dataPaths } from './core/ownerHash.js';
-import { runProcess } from './core/process.js';
 import { createJsonlLogger } from './logging/logger.js';
 import { redactText } from './logging/redact.js';
 import type { Config } from './config/schema.js';
@@ -73,7 +72,7 @@ async function check(configPath: string): Promise<number> {
   const paths = dataPaths(baseDir, config.owner.email);
   const logger = createJsonlLogger({ console: true });
   warnIfHooksMissing(PACKAGE_DIR, logger);
-  const adapters = await buildAdapters(config, createSecretStore(paths, config), logger);
+  const adapters = await buildAdapters(config, createSecretStore(paths), logger);
   await preflight(config, adapters, logger);
   const items = await adapters.workItems.findNewAssignments();
   process.stdout.write(`Checks passed. ${items.length} new assignment(s) for the owner right now:\n`);
@@ -120,7 +119,13 @@ async function setSecret(configPath: string, name: string): Promise<number> {
   const paths = dataPaths(baseDir, config.owner.email);
   const value = (await readSecretValue(`Value for "${name}": `)).trim();
   if (!value) throw new Error('No value entered.');
-  await new DpapiSecretBackend(paths.secrets, runProcess).set(name, value);
+  const backend = new DpapiSecretBackend(paths.secrets);
+  await backend.set(name, value);
+  // Read it back through the same backend so a broken store can never look like success.
+  if ((await backend.get(name)) !== value) {
+    process.stderr.write(`Stored "dpapi:${name}" but reading it back returned a different value. Run "secret set ${name}" again.\n`);
+    return 1;
+  }
   process.stdout.write(`Stored "dpapi:${name}" for the current Windows user.\n`);
   return 0;
 }
@@ -139,6 +144,7 @@ async function readSecretValue(prompt: string): Promise<string> {
   stdin.resume();
   return new Promise((resolve, reject) => {
     let value = '';
+    let settled = false;
     const onData = (chunk: string) => {
       for (const ch of chunk) {
         if (ch === '\r' || ch === '\n') return done();
@@ -147,15 +153,30 @@ async function readSecretValue(prompt: string): Promise<string> {
         else value += ch;
       }
     };
+    // Without these the promise never settles when stdin goes away, and the process exits silently with nothing stored.
+    const onClosed = () => done(new Error('Input closed before Enter; nothing was stored.'));
+    const onError = (err: Error) => done(new Error(`Could not read input (${err.message}); nothing was stored.`));
     const done = (err?: Error) => {
+      if (settled) return;
+      settled = true;
       stdin.off('data', onData);
-      stdin.setRawMode(false);
+      stdin.off('end', onClosed);
+      stdin.off('close', onClosed);
+      stdin.off('error', onError);
+      try {
+        stdin.setRawMode(false);
+      } catch {
+        // The stream may already be closed; nothing left to restore.
+      }
       stdin.pause();
       process.stdout.write('\n');
       if (err) reject(err);
       else resolve(value);
     };
     stdin.on('data', onData);
+    stdin.once('end', onClosed);
+    stdin.once('close', onClosed);
+    stdin.once('error', onError);
   });
 }
 

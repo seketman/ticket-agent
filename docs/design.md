@@ -193,6 +193,8 @@ Model-facing tools (MCP servers) are also generated from config: the orchestrato
 
 Secrets are never in config, only `secretRef` pointers. On the runner they are `dpapi:<name>`, resolved through Windows DPAPI and stored with `ticket-agent secret set <name>` under `data/<owner-hash>/secrets/`. For development on macOS, `env:<VAR>` reads an environment variable instead.
 
+DPAPI is called in-process through the `@primno/dpapi` native addon (N-API prebuilds calling `CryptProtectData` / `CryptUnprotectData`, CurrentUser scope), not through a child process. The first version spawned PowerShell for this, and the runner's endpoint protection blocks PowerShell launched from a Node script, so `secret set` and secret resolution could not run. Each `<name>.dpapi` file holds the raw DPAPI blob. The optional entropy is `ticket-agent/v1/<name>`, so a blob copied under another name does not decrypt; it is derived from public values and is not a defence against another process of the same Windows user (open item 12). A file that does not decrypt is reported with a request to re-run `secret set <name>`. `secret set` reads the value back through the same backend before it reports success.
+
 Startup validation fails fast and lists every problem: schema errors, values in the fields M0 uses that are still `<placeholders>` (the `heartbeat` values too, once `heartbeat.enabled` is true), and `workItems.fields` reference names that don't exist in the project (checked against the DevOps fields API; a missing name stops startup, because later milestones write to those fields).
 
 ### DevOps authentication
@@ -442,7 +444,7 @@ Set `--max-age` to about twice `heartbeat.intervalSeconds`. Outside the run wind
 | 9 | Load the holidays list | M1 |
 | 10 | Should the planner also avoid meetings in the owner's Outlook calendar? Needs `Calendars.Read`. | Later |
 | 11 | Check which headers Graph returns on self-sent mail inside the tenant, to finalize reply validation rule 3 | M1 |
-| 12 | DPAPI secrets (`data/<owner-hash>/secrets/`) can be decrypted by any process running as the same Windows user, including a spawned `claude -p`. Before the model runs: deny it read access to `data/**/secrets` (and the rest of `data/`), and/or add per-secret DPAPI entropy kept outside the secret file. | M1 |
+| 12 | DPAPI secrets (`data/<owner-hash>/secrets/`) can be decrypted by any process running as the same Windows user, including a spawned `claude -p`. The per-secret entropy (`ticket-agent/v1/<name>`) only stops blobs being swapped between names; it is derived from public values, so it does not help here. Before the model runs: deny it read access to `data/**/secrets` (and the rest of `data/`), and/or use entropy kept outside the secret file and out of the model's reach. | M1 |
 | 13 | Re-verify the `gh` identity (`gh api user` = `owner.githubAccount`) immediately before every code-host write (push, PR, merge), not only at startup: the active account can change while the orchestrator runs. | M2 |
 | 14 | Inbox hardening: cap `attempts` per event so a poison event goes to a dead-letter state instead of replaying forever, and make `complete()` check that the caller still holds the lease (claimed_at / lease owner) so an expired claim can't complete an event re-claimed by another worker. | M1 |
 | 15 | Poller: on HTTP 429 wait for `Retry-After` (already parsed into `AzureDevOpsHttpError.retryAfterSeconds`) instead of the normal interval. | M1 |

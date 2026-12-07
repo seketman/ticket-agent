@@ -1,33 +1,40 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import type { ProcessRunner } from '../core/process.js';
+import { Dpapi, isPlatformSupported } from '@primno/dpapi';
 import { SECRET_NAME, SecretNotFoundError, type WritableSecretBackend } from './secretStore.js';
 
 /**
- * Windows DPAPI (CurrentUser scope) through Windows PowerShell's
- * ProtectedData class. Node does the file I/O; PowerShell only encrypts or
- * decrypts. Values travel over stdin/stdout as base64, never on the command
- * line, so they don't show up in process listings.
+ * Windows DPAPI (CurrentUser scope), called in-process through the
+ * `@primno/dpapi` N-API addon (CryptProtectData / CryptUnprotectData).
+ * No child process is involved: endpoint protection on the runner blocks
+ * PowerShell launched from a Node script, which the previous backend used.
  *
- * Ciphertext lives in `<secretsDir>/<name>.dpapi` and only the Windows user
- * who wrote it can decrypt it.
+ * Each secret lives in `<secretsDir>/<name>.dpapi` as the raw DPAPI blob.
+ * Only the Windows user who wrote it can decrypt it.
+ *
+ * The optional entropy is `ticket-agent/v1/<name>`, so a blob copied to
+ * another name's file does not decrypt. It is derived from public values, so
+ * it is NOT a defence against another process running as the same Windows
+ * user (design.md open item 12).
  */
-const PS_PREFIX =
-  "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Security; " +
-  '$in = [Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); ' +
-  '$scope = [System.Security.Cryptography.DataProtectionScope]::CurrentUser; ';
 
-const PROTECT = PS_PREFIX + '[Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Protect($in, $null, $scope))';
-const UNPROTECT =
-  PS_PREFIX + '[Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Unprotect($in, $null, $scope))';
+/** The subset of the DPAPI addon this backend needs; injectable for tests. */
+export interface DpapiBindings {
+  protectData(data: Uint8Array, optionalEntropy: Uint8Array | null, scope: 'CurrentUser'): Uint8Array;
+  unprotectData(data: Uint8Array, optionalEntropy: Uint8Array | null, scope: 'CurrentUser'): Uint8Array;
+}
 
-const POWERSHELL = 'powershell.exe';
-const PS_ARGS = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command'];
+const ENTROPY_PREFIX = 'ticket-agent/v1/';
+
+/** The native addon, or null where DPAPI is unavailable (every non-Windows platform). */
+export function nativeDpapi(): DpapiBindings | null {
+  return isPlatformSupported ? Dpapi : null;
+}
 
 export class DpapiSecretBackend implements WritableSecretBackend {
   constructor(
     private readonly secretsDir: string,
-    private readonly run: ProcessRunner,
+    private readonly dpapi: DpapiBindings | null = nativeDpapi(),
   ) {}
 
   private file(name: string): string {
@@ -35,12 +42,32 @@ export class DpapiSecretBackend implements WritableSecretBackend {
     return path.join(this.secretsDir, `${name}.dpapi`);
   }
 
+  private bindings(): DpapiBindings {
+    if (!this.dpapi) {
+      throw new Error(
+        `DPAPI is Windows-only and its native module is not available on this system (${process.platform}). ` +
+          'Use an "env:<VAR>" secretRef instead.',
+      );
+    }
+    return this.dpapi;
+  }
+
   async set(name: string, value: string): Promise<void> {
     if (!value) throw new Error('Refusing to store an empty secret.');
     const file = this.file(name);
-    const cipher = await this.powershell(PROTECT, Buffer.from(value, 'utf8').toString('base64'), 'protect');
+    const dpapi = this.bindings();
+    // Fresh, zero-offset copies: the addon reads the backing memory directly.
+    const plain = new Uint8Array(Buffer.from(value, 'utf8'));
+    let blob: Uint8Array;
+    try {
+      blob = dpapi.protectData(plain, entropy(name), 'CurrentUser');
+    } catch (err) {
+      throw new Error(`DPAPI could not encrypt "dpapi:${name}": ${reason(err)}`);
+    } finally {
+      plain.fill(0);
+    }
     mkdirSync(this.secretsDir, { recursive: true });
-    writeFileSync(file, cipher + '\n', { encoding: 'utf8', mode: 0o600 });
+    writeFileSync(file, blob, { mode: 0o600 });
   }
 
   async get(name: string): Promise<string> {
@@ -48,17 +75,29 @@ export class DpapiSecretBackend implements WritableSecretBackend {
     if (!existsSync(file)) {
       throw new SecretNotFoundError(`dpapi:${name}`, `Run "node dist/main.js secret set ${name}".`);
     }
-    const plain = await this.powershell(UNPROTECT, readFileSync(file, 'utf8').trim(), 'unprotect');
-    return Buffer.from(plain, 'base64').toString('utf8');
-  }
-
-  private async powershell(script: string, inputBase64: string, op: string): Promise<string> {
-    const result = await this.run(POWERSHELL, [...PS_ARGS, script], { input: inputBase64 });
-    const out = result.stdout.trim();
-    if (result.code !== 0 || !/^[A-Za-z0-9+/=]+$/.test(out)) {
-      // stderr comes from PowerShell, not from the secret; still keep it short.
-      throw new Error(`DPAPI ${op} failed (exit ${result.code}): ${result.stderr.trim().slice(0, 300)}`);
+    const dpapi = this.bindings();
+    const blob = new Uint8Array(readFileSync(file));
+    let plain: Uint8Array;
+    try {
+      plain = dpapi.unprotectData(blob, entropy(name), 'CurrentUser');
+    } catch (err) {
+      throw new Error(
+        `Secret "dpapi:${name}" could not be decrypted for the current Windows user (${reason(err)}). ` +
+          'It may be corrupted, written by another user or machine, or in an older format. ' +
+          `Re-run "node dist/main.js secret set ${name}".`,
+      );
     }
-    return out;
+    const value = Buffer.from(plain.buffer, plain.byteOffset, plain.byteLength).toString('utf8');
+    plain.fill(0);
+    return value;
   }
+}
+
+function entropy(name: string): Uint8Array {
+  return new Uint8Array(Buffer.from(ENTROPY_PREFIX + name, 'utf8'));
+}
+
+/** The addon's own message (e.g. a Windows error code); never contains secret bytes. */
+function reason(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).slice(0, 200);
 }

@@ -1,24 +1,43 @@
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { ProcessRunner } from '../src/core/process.js';
 import { createJsonlLogger } from '../src/logging/logger.js';
-import { DpapiSecretBackend } from '../src/secrets/dpapi.js';
+import { type DpapiBindings, DpapiSecretBackend } from '../src/secrets/dpapi.js';
 import { CompositeSecretStore, SecretNotFoundError } from '../src/secrets/secretStore.js';
 
-/** Fake PowerShell: "encrypts" by reversing the base64 payload; records argv and stdin. */
-function fakePowershell() {
-  const calls: Array<{ cmd: string; args: string[]; input?: string }> = [];
-  const run: ProcessRunner = async (cmd, args, opts) => {
-    calls.push({ cmd, args, input: opts?.input });
-    const script = args[args.length - 1]!;
-    const input = (opts?.input ?? '').trim();
-    const out = Buffer.from(Buffer.from(input, 'base64').reverse()).toString('base64');
-    expect(script).toMatch(script.includes('::Unprotect(') ? /Unprotect/ : /Protect/);
-    return { code: 0, stdout: out + '\r\n', stderr: '' };
+const MAGIC = Buffer.from('FAKEDPAPI');
+
+/**
+ * Fake DPAPI: the "blob" is MAGIC, the entropy length and bytes, then the
+ * reversed plaintext. Unprotect fails, like the real API, on a foreign blob or
+ * different entropy.
+ */
+function fakeDpapi(): DpapiBindings & { scopes: string[] } {
+  const scopes: string[] = [];
+  return {
+    scopes,
+    protectData(data, entropy, scope) {
+      scopes.push(scope);
+      const e = Buffer.from(entropy ?? new Uint8Array());
+      return Buffer.concat([MAGIC, Buffer.from([e.length]), e, Buffer.from(data).reverse()]);
+    },
+    unprotectData(blob, entropy, scope) {
+      scopes.push(scope);
+      const b = Buffer.from(blob);
+      const e = Buffer.from(entropy ?? new Uint8Array());
+      const len = b[MAGIC.length];
+      const stored = b.subarray(MAGIC.length + 1, MAGIC.length + 1 + (len ?? 0));
+      if (!b.subarray(0, MAGIC.length).equals(MAGIC) || len === undefined || !stored.equals(e)) {
+        throw new Error('Encryption/Decryption failed. Error code: 13');
+      }
+      return Buffer.from(b.subarray(MAGIC.length + 1 + len)).reverse();
+    },
   };
-  return { run, calls };
+}
+
+function tempSecretsDir(): string {
+  return path.join(mkdtempSync(path.join(tmpdir(), 'ta-secrets-')), 'secrets');
 }
 
 describe('secret store', () => {
@@ -32,28 +51,51 @@ describe('secret store', () => {
     await expect(new CompositeSecretStore({ env: {} }).resolve('dpapi:azdo')).rejects.toThrow(/only available on Windows/);
   });
 
-  it('round-trips through DPAPI without putting the secret on the command line', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'ta-secrets-'));
-    const { run, calls } = fakePowershell();
-    const backend = new DpapiSecretBackend(path.join(dir, 'secrets'), run);
+  it('round-trips through DPAPI in CurrentUser scope, storing only the blob', async () => {
+    const dir = tempSecretsDir();
+    const dpapi = fakeDpapi();
+    const backend = new DpapiSecretBackend(dir, dpapi);
 
-    await backend.set('azdo', 'super-secret-pat');
-    const file = path.join(dir, 'secrets', 'azdo.dpapi');
+    await backend.set('azdo', 'super-secret-pat-ü');
+    const file = path.join(dir, 'azdo.dpapi');
     expect(existsSync(file)).toBe(true);
-    expect(readFileSync(file, 'utf8')).not.toContain('super-secret-pat');
+    expect(readFileSync(file).includes(Buffer.from('super-secret-pat-ü'))).toBe(false);
 
     const store = new CompositeSecretStore({ dpapi: backend });
-    expect(await store.resolve('dpapi:azdo')).toBe('super-secret-pat');
+    expect(await store.resolve('dpapi:azdo')).toBe('super-secret-pat-ü');
+    expect(new Set(dpapi.scopes)).toEqual(new Set(['CurrentUser']));
+  });
 
-    for (const c of calls) {
-      expect(c.cmd).toBe('powershell.exe');
-      expect(c.args.join(' ')).not.toContain('super-secret-pat');
-      expect(c.args.join(' ')).not.toContain(Buffer.from('super-secret-pat').toString('base64'));
-    }
+  it('binds each blob to its secret name through the entropy', async () => {
+    const dir = tempSecretsDir();
+    const backend = new DpapiSecretBackend(dir, fakeDpapi());
+    await backend.set('azdo', 'super-secret-pat');
+    copyFileSync(path.join(dir, 'azdo.dpapi'), path.join(dir, 'graph.dpapi'));
+
+    const err = await backend.get('graph').then(
+      () => undefined,
+      (e: unknown) => e as Error,
+    );
+    expect(err?.message).toMatch(/could not be decrypted.*Re-run "node dist\/main\.js secret set graph"/);
+    expect(err?.message).not.toContain('super-secret-pat');
+  });
+
+  it('asks to re-run "secret set" when the file is corrupted', async () => {
+    const dir = tempSecretsDir();
+    const backend = new DpapiSecretBackend(dir, fakeDpapi());
+    await backend.set('azdo', 'super-secret-pat');
+    writeFileSync(path.join(dir, 'azdo.dpapi'), 'not a DPAPI blob\n');
+    await expect(backend.get('azdo')).rejects.toThrow(/could not be decrypted.*secret set azdo/);
+  });
+
+  it.skipIf(process.platform === 'win32')('reports that DPAPI is Windows-only when the native module is unavailable', async () => {
+    const backend = new DpapiSecretBackend(tempSecretsDir());
+    await expect(backend.set('azdo', 'x')).rejects.toThrow(/DPAPI is Windows-only/);
+    await expect(new DpapiSecretBackend(tempSecretsDir(), null).set('azdo', 'x')).rejects.toThrow(/DPAPI is Windows-only/);
   });
 
   it('rejects path-like secret names and reports unset secrets', async () => {
-    const backend = new DpapiSecretBackend(mkdtempSync(path.join(tmpdir(), 'ta-secrets-')), fakePowershell().run);
+    const backend = new DpapiSecretBackend(tempSecretsDir(), fakeDpapi());
     await expect(backend.set('../escape', 'x')).rejects.toThrow(/Invalid secret name/);
     await expect(backend.get('missing')).rejects.toThrow(/secret set missing/);
   });

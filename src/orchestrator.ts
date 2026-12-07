@@ -34,10 +34,11 @@ export function secretRefs(config: Config): string[] {
   return [config.workItems.auth.secretRef, config.mailbox.auth.secretRef, heartbeatTarget(config)?.auth.secretRef ?? ''].filter(Boolean);
 }
 
-export function createSecretStore(paths: DataPaths, config: Config, run: ProcessRunner = runProcess): SecretStore {
+export function createSecretStore(paths: DataPaths): SecretStore {
   return new CompositeSecretStore({
     env: process.env,
-    dpapi: platform() === 'win32' ? new DpapiSecretBackend(paths.secrets, scrubbedRunner(run, secretRefs(config))) : undefined,
+    // In-process DPAPI: no child process (see src/secrets/dpapi.ts).
+    dpapi: platform() === 'win32' ? new DpapiSecretBackend(paths.secrets) : undefined,
   });
 }
 
@@ -219,7 +220,7 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
     const released = inbox.releaseClaims();
     if (released) logger.warn('inbox.claims-released', { count: released });
 
-    const adapters = await buildAdapters(config, deps.secrets ?? createSecretStore(paths, config), logger, {
+    const adapters = await buildAdapters(config, deps.secrets ?? createSecretStore(paths), logger, {
       fetchFn: deps.fetchFn,
       run: deps.run,
     });
