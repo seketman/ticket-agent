@@ -1,3 +1,5 @@
+import { DAY_MS, HOUR_MS } from './time.js';
+import { CLAUDE_AUTH_PROBLEMS, CLAUDE_AUTH_WARNINGS, type ClaudeAuthProblem, type ClaudeAuthWarning } from './claudeAuth.js';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { Config, HeartbeatConfig } from '../config/schema.js';
@@ -12,15 +14,16 @@ import {
   type HeartbeatStatus,
   type StatusPublisher,
   type StatusPublisherAccess,
+  WORKER_PAUSE_REASONS,
+  type WorkerHeartbeat,
 } from './ports.js';
 
 /** Longest wait between publishes while the status repo keeps refusing the token. */
-export const MAX_HEARTBEAT_BACKOFF_MS = 60 * 60 * 1000;
+export const MAX_HEARTBEAT_BACKOFF_MS = HOUR_MS;
 
 /** Upper bound for the final 'stopped' publish during stop(). */
 export const DEFAULT_STOP_TIMEOUT_MS = 5_000;
 
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface HeartbeatTarget {
   repo: string;
@@ -60,6 +63,8 @@ export interface StatusInputs {
   poller: PollerSnapshot;
   pendingCount: number | null;
   heartbeatPatExpiresInDays: number | null;
+  claudeAuth?: { ok: boolean; problem: ClaudeAuthProblem | null; warning: ClaudeAuthWarning | null; daysLeft: number | null } | null;
+  worker?: WorkerHeartbeat | null;
 }
 
 function isKnownHaltReason(reason: unknown): reason is HeartbeatHaltReason {
@@ -92,6 +97,24 @@ export function buildHeartbeatStatus(input: StatusInputs): HeartbeatStatus {
     },
     inbox: { pendingCount: input.pendingCount },
     heartbeat: { patExpiresInDays: input.heartbeatPatExpiresInDays },
+    // Only known problems, so nothing free-text reaches the status file.
+    claudeAuth: input.claudeAuth
+      ? {
+          ok: input.claudeAuth.ok,
+          problem: (CLAUDE_AUTH_PROBLEMS as readonly string[]).includes(input.claudeAuth.problem ?? '') ? input.claudeAuth.problem : null,
+          warning: (CLAUDE_AUTH_WARNINGS as readonly string[]).includes(input.claudeAuth.warning ?? '') ? input.claudeAuth.warning : null,
+          daysLeft: input.claudeAuth.daysLeft,
+        }
+      : null,
+    worker: input.worker
+      ? {
+          // Only a known code, so nothing free-text reaches the status file.
+          pausedFor: (WORKER_PAUSE_REASONS as readonly string[]).includes(input.worker.pausedFor ?? '') ? input.worker.pausedFor : null,
+          blockedCount: input.worker.blockedCount,
+          deadLetterCount: input.worker.deadLetterCount,
+          lastHandledAt: input.worker.lastHandledAt,
+        }
+      : null,
   };
 }
 

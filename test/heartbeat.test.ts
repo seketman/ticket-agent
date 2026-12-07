@@ -71,7 +71,7 @@ describe('heartbeat status payload', () => {
   it('carries exactly the documented keys and nothing that identifies the client, the owner or the host', () => {
     const running = statusFor('running');
     expect(Object.keys(running).sort()).toEqual(
-      ['app', 'heartbeat', 'inbox', 'node', 'pid', 'platform', 'poller', 'schemaVersion', 'startedAt', 'state', 'updatedAt'].sort(),
+      ['app', 'claudeAuth', 'heartbeat', 'inbox', 'node', 'pid', 'platform', 'poller', 'schemaVersion', 'startedAt', 'state', 'updatedAt', 'worker'].sort(),
     );
     expect(Object.keys(running.poller).sort()).toEqual(
       ['consecutiveAuthFailures', 'insideRunWindow', 'lastPollAt', 'lastPollOk', 'patExpiresInDays'].sort(),
@@ -89,6 +89,16 @@ describe('heartbeat status payload', () => {
 
     const text = JSON.stringify(halted);
     expect(text).not.toMatch(/@|https?:|hostname/i);
+  });
+
+  it('publishes the worker as fixed codes and counters only; an unknown pause reason is dropped', () => {
+    const base = { state: 'running' as const, now: new Date(), startedAt: '2026-01-05T09:00:00.000Z', version: '0.1.0', poller: snapshot, pendingCount: 0, heartbeatPatExpiresInDays: null };
+    const worker = { pausedFor: 'repo-unavailable' as const, blockedCount: 1, deadLetterCount: 2, lastHandledAt: '2026-01-05T09:30:00.000Z' };
+    expect(buildHeartbeatStatus({ ...base, worker }).worker).toEqual(worker);
+    const leaked = buildHeartbeatStatus({ ...base, worker: { ...worker, pausedFor: 'fetch failed for #4711' as never } });
+    expect(leaked.worker!.pausedFor).toBeNull();
+    expect(JSON.stringify(leaked)).not.toContain('4711');
+    expect(buildHeartbeatStatus(base).worker).toBeNull();
   });
 
   it('publishes only allowlisted halt reasons, even when a caller sneaks free text past the type', () => {

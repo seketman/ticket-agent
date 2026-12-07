@@ -11,6 +11,7 @@ export function validRawConfig(): Record<string, any> {
   const raw = JSON.parse(readFileSync(path.join(root, 'config.example.json'), 'utf8'));
   raw.forbiddenTerms = ['acme-secret', 'example-corp'];
   raw.timezone = 'UTC';
+  raw.sandbox = true; // required, no default
   raw.owner = { email: 'owner@example.com', githubAccount: 'example-owner' };
   raw.language.work = 'en';
   raw.language.owner = 'en';
@@ -18,6 +19,11 @@ export function validRawConfig(): Record<string, any> {
   raw.workItems.project = 'Example Project';
   raw.workItems.auth = { method: 'pat', secretRef: 'env:AZDO_PAT', expiresAt: '2099-12-31' };
   raw.codeHost.repo = 'example-org/example-repo';
+  raw.codeHost.git.remote = 'upstream';
+  raw.codeHost.git.protectedRemotes = ['origin'];
+  delete raw.codeHost.clone;
+  // M0 behavior by default (poll only); workflow tests switch to the local mailbox.
+  raw.mailbox = { adapter: 'graph', tenantId: '<tenant>', appId: '<app>', subjectPrefix: '[Ticket Agent]', auth: { secretRef: 'dpapi:graph' } };
   return raw;
 }
 

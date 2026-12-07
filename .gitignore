@@ -5,6 +5,8 @@
 # Runtime state: per-owner database, worktrees, logs and artifacts. Ignored at
 # any depth, so data stays out of git even when the config lives in a subdirectory.
 **/data/
+# The agent's own clone and worktrees (M2).
+**/workspace/
 *.db
 *.db-wal
 *.db-shm

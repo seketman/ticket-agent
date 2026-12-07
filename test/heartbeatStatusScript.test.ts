@@ -116,3 +116,35 @@ describe('heartbeat-status script', () => {
     expect(evaluateStatus(status(), { now: NOW, maxAgeSeconds: 599 }).code).toBe(1);
   });
 });
+
+describe('heartbeat status line: Claude login', () => {
+  it('shows a login problem, or the days left when ok, and nothing when absent', () => {
+    const opts = { now: NOW, maxAgeSeconds: 1800 };
+    expect(evaluateStatus(status({ claudeAuth: { ok: false, problem: 'expiring', daysLeft: 2 } }), opts).line).toContain('Claude login expiring');
+    expect(evaluateStatus(status({ claudeAuth: { ok: true, problem: null, daysLeft: 20 } }), opts).line).toContain('Claude login 20d');
+    expect(evaluateStatus(status({ claudeAuth: null }), opts).line).not.toContain('Claude login');
+  });
+});
+
+describe('heartbeat status line: worker', () => {
+  const opts = { now: NOW, maxAgeSeconds: 1800 };
+
+  it('shows a pause, blocked tickets, dead letters and the last event, and nothing when absent', () => {
+    const line = evaluateStatus(
+      status({ worker: { pausedFor: 'repo-unavailable', blockedCount: 2, deadLetterCount: 1, lastHandledAt: '2026-01-05T10:25:00.000Z' } }),
+      opts,
+    ).line;
+    expect(line).toContain('worker PAUSED (repo-unavailable)');
+    expect(line).toContain('blocked 2');
+    expect(line).toContain('dead letters 1');
+    expect(line).toContain('last event 5m ago');
+    const quiet = evaluateStatus(status({ worker: { pausedFor: null, blockedCount: 0, deadLetterCount: 0, lastHandledAt: null } }), opts).line;
+    expect(quiet).not.toMatch(/PAUSED|blocked|dead letters|last event/);
+    expect(evaluateStatus(status({ worker: null }), opts).line).not.toMatch(/PAUSED|last event/);
+  });
+
+  it('strips control characters from the worker fields too', () => {
+    const line = evaluateStatus(status({ worker: { pausedFor: 'x\u001b[31m', blockedCount: 0, deadLetterCount: 0, lastHandledAt: null } }), opts).line;
+    expect(line).not.toContain('\u001b');
+  });
+});

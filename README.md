@@ -2,7 +2,7 @@
 
 An always-on agent built on Claude Code that works the tickets assigned to one developer: it analyzes, estimates, implements, reviews, smoke tests, opens the PR, merges, resolves the ticket and logs the hours. The developer approves at two gates by email.
 
-**Status:** milestone M0. The orchestrator starts, proves the owner's identity, and polls Azure DevOps (read-only) for new assignments into a durable SQLite inbox. Nothing is analyzed or written yet.
+**Status:** milestone M1, in sandbox mode with a local mailbox. The orchestrator proves the owner's identity, polls Azure DevOps for new assignments into a durable SQLite inbox, analyzes each one with Claude Code in its own clone of the repo, proposes an estimate and a time range at Gate 1 (an email written as a file), and on `APPROVE` makes the first ticket writes, which sandbox mode records locally instead of sending. Implementation, review, PR and merge come in later milestones.
 
 - Design: [docs/design.md](docs/design.md)
 - Tools: Azure DevOps, GitHub, Microsoft 365 (Graph), Figma, Chrome, Claude Code. Each one sits behind an adapter, chosen by config.
@@ -12,7 +12,9 @@ An always-on agent built on Claude Code that works the tickets assigned to one d
 
 - Node.js 22.13 or later (uses the built-in `node:sqlite`)
 - `gh` CLI, logged in as the owner (`gh auth login`)
-- An Azure DevOps PAT with **Work Items: Read** (see [DevOps authentication](docs/design.md#devops-authentication))
+- An Azure DevOps PAT with **Work Items: Read**, enough in sandbox mode; live mode (`"sandbox": false`) needs **Work Items: Read & write** (see [DevOps authentication](docs/design.md#devops-authentication))
+- Claude Code logged in with a claude.ai account on the machine that runs the agent (`claude` then `/login`)
+- `git`, with access to the code-host repo through the system credential manager
 - Optional, for the [heartbeat](docs/design.md#heartbeat): a private GitHub repo for status files and a fine-grained GitHub PAT limited to it (**Contents: Read and write**, **Metadata: Read**)
 
 ## Setup
@@ -23,7 +25,7 @@ npm run build
 cp config.example.json config.local.json
 ```
 
-Fill in `config.local.json`: every `<placeholder>` in `owner`, `workItems`, `codeHost.repo`, `timezone` and `forbiddenTerms` must be real. Set `workItems.auth.expiresAt` to the PAT expiry date shown when you created it.
+Fill in `config.local.json`: every `<placeholder>` in `owner`, `workItems`, `codeHost.repo`, `codeHost.clone.url`, `codeHost.git.remote`, `codeHost.git.protectedRemotes`, `timezone` and `forbiddenTerms` must be real. `codeHost.clone.reference` is optional: set it to an existing clone or delete the key, since a value left as a placeholder is refused. Set `workItems.auth.expiresAt` to the PAT expiry date shown when you created it.
 
 Store the PAT:
 
@@ -65,6 +67,24 @@ node dist/main.js start    # run the orchestrator until Ctrl+C
 ```
 
 Startup refuses to run if the config is invalid, the PAT is expired, the DevOps or `gh` identity is not the owner, or a configured field reference name doesn't exist. Logs are JSONL under `data/<owner-hash>/logs/orchestrator.jsonl` (`TICKET_AGENT_LOG_LEVEL=debug` for poll details). State is in `data/<owner-hash>/state.db`.
+
+### Sandbox runs with the local mailbox
+
+`sandbox` is required (no default), so live mode is never reached by leaving it out; `start` logs the mode and `check` and `status` print it. With `"sandbox": true` and `"mailbox": { "adapter": "local", ... }` the agent analyzes new assignments, proposes a range and opens Gate 1, but writes nothing to the tracker: every write is recorded in the state database instead. Gate emails are files under `data/<owner-hash>/mailbox/outbox/` (open the `.html` in a browser). With a `graph` mailbox the workflow stays off and the agent only polls, as in M0.
+
+```sh
+node dist/main.js status                     # read-only: tickets, states, ranges, open gates, recorded sandbox writes
+node dist/main.js reply 123 APPROVE           # answer the open gate of work item 123
+node dist/main.js reply 123 "REJECT duplicate"
+node dist/main.js reply 123 - < answers.txt   # free-text answers (multi-line) trigger a new analysis (at most workflow.maxAnswerRounds)
+node dist/main.js reply 123 RETRY             # a blocked ticket: run the failed step again
+```
+
+The analysis reads the agent's **own** clone under `workspace/<owner-hash>/clone`, fetched and checked out at `<codeHost.git.remote>/<baseBranch>` before every analysis. Set `codeHost.git.remote` and `codeHost.clone.url`; `codeHost.clone.reference` may point at your existing clone to save bandwidth (it is only read). Your own checkout is never switched, fetched into or given worktrees. Model runs read only the clone, are denied every file tool on `data/`, the config file and your credentials (`~/.ssh`, `~/.claude`, `~/.config/gh`, git, cloud CLI, netrc and npm credentials), get no shell, and are killed with their whole process tree after `agent.runTimeoutMinutes`. `codeHost.clone.url` must not carry credentials; use the system credential manager.
+
+When a step keeps failing (or an event is dead-lettered), the ticket is `BLOCKED` and you get a block email; fix the cause and reply `RETRY`. While the Claude login has a problem the agent claims no work, re-checks it every 5 minutes and resumes by itself once it is fixed. If the clone cannot be fetched (code host or network down), no ticket is blocked at first: the agent holds work that needs the clone with a backoff up to an hour (gate replies are still handled), tells you once it lasts more than an hour and again every day, and resumes once a fetch works. After a day of failed fetches it stops waiting: those tickets are blocked after their last attempt, so fix the cause (base branch, credential, network) and reply `RETRY`. On shutdown a step still running after 2 minutes is killed and handed out again, without spending one of its attempts.
+
+On the runner, set `agent.command` to the full path of `claude.exe` (find it with `where.exe claude`): the scheduled task's PATH can differ from your shell's, so on Windows a bare name or a `.cmd` shim is refused at startup. `check` reports the Claude login (`claude auth status`; an expiring login is a warning, a missing or expired one a failure), and `start` fails if `auth status` cannot run at all. `start` and `check` refuse to run while `ANTHROPIC_API_KEY` is set.
 
 ## Windows: start at logon
 

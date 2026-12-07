@@ -1,8 +1,20 @@
 import type { EventEmitter } from 'node:events';
+import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { platform } from 'node:os';
+import path from 'node:path';
 import type { Config } from './config/schema.js';
 import { AzureDevOpsHttp, type FetchFn } from './adapters/azure-devops/http.js';
+import { AzureDevOpsWorkItemDetailReader } from './adapters/azure-devops/workItemDetails.js';
 import { AzureDevOpsWorkItemReader } from './adapters/azure-devops/workItemReader.js';
+import { AzureDevOpsWorkItemWriter } from './adapters/azure-devops/workItemWriter.js';
+import { LocalMailbox, localMailboxPaths } from './adapters/local/mailbox.js';
+import { SandboxWorkItemWriter } from './adapters/sandbox/workItemWriter.js';
+import { runClaude, type ProtectedPaths } from './core/claude.js';
+import { AgentClone } from './adapters/git/agentClone.js';
+import { assertNoApiKey, ClaudeAuthMonitor, type ClaudeAuthStatus } from './core/claudeAuth.js';
+import { Worker } from './core/worker.js';
+import { type PreparedRepo, TicketWorkflow } from './core/workflow.js';
+import type { RunWindow } from './core/runWindow.js';
 import { GhIdentity } from './adapters/github/ghIdentity.js';
 import { GitHubStatusPublisher } from './adapters/github/statusPublisher.js';
 import { appVersion, buildHeartbeatStatus, Heartbeat, heartbeatTarget } from './core/heartbeat.js';
@@ -12,8 +24,16 @@ import { acquireLock } from './core/lock.js';
 import { dataPaths, type DataPaths } from './core/ownerHash.js';
 import { patExpiryStatus } from './core/patExpiry.js';
 import { AssignmentPoller, type PollerHaltReason } from './core/poller.js';
-import type { CodeHostIdentity, StatusPublisher, StatusPublisherAccess, WorkItemReader } from './core/ports.js';
-import { runProcess, scrubbedRunner, type ProcessRunner } from './core/process.js';
+import type {
+  CodeHostIdentity,
+  StatusPublisher,
+  StatusPublisherAccess,
+  WorkItemDetailReader,
+  WorkerHeartbeat,
+  WorkItemReader,
+  WorkItemWriter,
+} from './core/ports.js';
+import { childEnv, runProcess, scrubbedRunner, type ProcessRunner } from './core/process.js';
 import { createJsonlLogger, errorFields, type Logger } from './logging/logger.js';
 import { registerSecret } from './logging/redact.js';
 import { DpapiSecretBackend } from './secrets/dpapi.js';
@@ -21,6 +41,7 @@ import { CompositeSecretStore, type SecretStore } from './secrets/secretStore.js
 import type { DatabaseSync } from 'node:sqlite';
 import { openDatabase } from './storage/db.js';
 import { Inbox } from './storage/inbox.js';
+import { TicketStore } from './storage/ticketStore.js';
 
 export class StartupError extends Error {
   constructor(message: string) {
@@ -31,7 +52,8 @@ export class StartupError extends Error {
 
 /** Every secret ref in use. `env:` ones are removed from child process environments. A disabled heartbeat's ref is not in use. */
 export function secretRefs(config: Config): string[] {
-  return [config.workItems.auth.secretRef, config.mailbox.auth.secretRef, heartbeatTarget(config)?.auth.secretRef ?? ''].filter(Boolean);
+  const mailboxRef = config.mailbox.adapter === 'graph' ? config.mailbox.auth.secretRef : '';
+  return [config.workItems.auth.secretRef, mailboxRef, heartbeatTarget(config)?.auth.secretRef ?? ''].filter(Boolean);
 }
 
 export function createSecretStore(paths: DataPaths): SecretStore {
@@ -44,6 +66,9 @@ export function createSecretStore(paths: DataPaths): SecretStore {
 
 export interface Adapters {
   workItems: WorkItemReader;
+  workItemDetails: WorkItemDetailReader;
+  /** Live tracker writes. Absent in sandbox mode, so nothing can reach the tracker by mistake. */
+  liveWriter?: WorkItemWriter;
   codeHost: CodeHostIdentity;
   /** Present only when the heartbeat is enabled. */
   statusPublisher?: StatusPublisher & StatusPublisherAccess;
@@ -70,6 +95,8 @@ export async function buildAdapters(
   }
   return {
     workItems: new AzureDevOpsWorkItemReader(http, config.workItems, config.owner.email, logger),
+    workItemDetails: new AzureDevOpsWorkItemDetailReader(http, config.workItems),
+    ...(config.sandbox ? {} : { liveWriter: new AzureDevOpsWorkItemWriter(http, config.workItems) }),
     // Children never inherit env: secrets (e.g. the PAT); see scrubbedRunner.
     codeHost: new GhIdentity(scrubbedRunner(io.run ?? runProcess, secretRefs(config))),
     ...(statusPublisher ? { statusPublisher } : {}),
@@ -149,6 +176,182 @@ export interface OrchestratorDeps {
   packageDir?: string;
   /** Upper bound for the final heartbeat publish in stop(). */
   heartbeatStopTimeoutMs?: number;
+  /** The config file; model runs are denied access to it. */
+  configFile?: string;
+  /** Worker tick, for tests. */
+  workerTickMs?: number;
+  /** Upper bound for stop() to wait for the event in progress before killing its children. */
+  workerStopTimeoutMs?: number;
+  /** Environment checked for variables that must not be set; defaults to this process's. */
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * `agent.command` is "claude" (looked up on PATH) or a full path. A path must
+ * exist: the scheduled task's PATH can differ from an interactive shell's, and
+ * a missing program would only surface at the first model run.
+ */
+export function assertAgentCommand(command: string, os: NodeJS.Platform = platform(), exists: (p: string) => boolean = existsSync): void {
+  if (os === 'win32') {
+    // A scheduled task's PATH differs from an interactive shell's, and only a real .exe spawns without a shell.
+    if (!path.win32.isAbsolute(command) || !/\.exe$/i.test(command)) {
+      throw new StartupError(`On Windows agent.command must be the full path of claude.exe (got "${command}").`);
+    }
+    if (!exists(command)) throw new StartupError(`agent.command "${command}" does not exist.`);
+    return;
+  }
+  const isPath = path.isAbsolute(command) || command.includes('/') || command.includes('\\');
+  if (isPath && !exists(command)) {
+    throw new StartupError(`agent.command "${command}" does not exist. Set it to the full path of the Claude Code executable.`);
+  }
+}
+
+/**
+ * A runner whose children are all killed when `signal` aborts. Shutdown aborts
+ * it once the worker's drain bound has passed, so a hung model run or git
+ * call cannot hold the owner lock forever.
+ */
+export function abortableRunner(run: ProcessRunner, signal: AbortSignal): ProcessRunner {
+  return (command, args, options = {}) => run(command, args, { ...options, signal });
+}
+
+/** Environment for git: no secrets, and never an interactive prompt (terminal or credential manager). */
+export function gitEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...base, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+}
+
+export interface BuildWorkerInput {
+  config: Config;
+  baseDir: string;
+  paths: DataPaths;
+  adapters: Adapters;
+  db: DatabaseSync;
+  inbox: Inbox;
+  logger: Logger;
+  deps: OrchestratorDeps;
+}
+
+export interface BuiltWorker {
+  worker: Worker;
+  mailbox: LocalMailbox;
+  authMonitor: ClaudeAuthMonitor;
+  /** The worker's heartbeat section; null when its counters cannot be read. */
+  heartbeat: () => WorkerHeartbeat | null;
+}
+
+/**
+ * Builds the M1 workflow and its worker, or returns undefined (logged) when
+ * the configured mailbox has no adapter yet: the agent then keeps M0
+ * behavior (poll only).
+ */
+export function buildWorker({
+  config,
+  baseDir,
+  paths,
+  adapters,
+  db,
+  inbox,
+  logger,
+  deps,
+}: BuildWorkerInput): BuiltWorker | undefined {
+  if (config.mailbox.adapter !== 'local') {
+    logger.warn('workflow.disabled', {
+      reason: 'The graph mailbox adapter is not implemented yet (admin consent pending). Set mailbox.adapter to "local" to run the workflow.',
+    });
+    return undefined;
+  }
+  const store = new TicketStore(db);
+  const writer: WorkItemWriter | undefined = config.sandbox ? new SandboxWorkItemWriter(db, logger) : adapters.liveWriter;
+  if (!writer) throw new StartupError('Live mode needs the work-item writer; set "sandbox": true to run without it.');
+  const mailbox = new LocalMailbox(localMailboxPaths(paths.root), config.owner.email, logger);
+  const protectedPaths: ProtectedPaths = { dataRoot: path.join(baseDir, 'data'), ...(deps.configFile ? { configFile: deps.configFile } : {}) };
+  const { remote, baseBranch } = config.codeHost.git;
+  const cloneCfg = config.codeHost.clone;
+  if (!remote || !cloneCfg) {
+    throw new StartupError(
+      'The workflow analyzes the agent\'s own clone: set codeHost.git.remote and codeHost.clone.url (and optionally codeHost.clone.reference) in config.local.json.',
+    );
+  }
+  if (cloneCfg.reference && !(existsSync(cloneCfg.reference) && statSync(cloneCfg.reference).isDirectory())) {
+    throw new StartupError(`codeHost.clone.reference "${cloneCfg.reference}" is not a directory.`);
+  }
+  assertAgentCommand(config.agent.command);
+  // Every child (model run, git, auth status) is killed if shutdown outlives the worker's drain bound.
+  const shutdown = new AbortController();
+  const baseRun = abortableRunner(deps.run ?? runProcess, shutdown.signal);
+  const run = scrubbedRunner(baseRun, secretRefs(config));
+  // git never prompts: an unattended run must fail fast instead of waiting for input.
+  const gitEnv = gitEnvironment(childEnv(secretRefs(config)));
+  const clone = new AgentClone(
+    (command, args, options = {}) => baseRun(command, args, { ...options, env: gitEnv }),
+    {
+      dir: paths.clone,
+      workspaceRoot: paths.workspace,
+      url: cloneCfg.url,
+      remote,
+      baseBranch,
+      ...(cloneCfg.reference ? { reference: cloneCfg.reference } : {}),
+    },
+    logger,
+  );
+  const workflow = new TicketWorkflow({
+    config,
+    db,
+    store,
+    inbox,
+    reader: adapters.workItemDetails,
+    writer,
+    mailbox,
+    notifier: mailbox,
+    runModel: (req) => runClaude(run, config.agent.command, req, protectedPaths),
+    prepareRepo: async (): Promise<PreparedRepo> => ({ cwd: paths.clone, base: `${remote}/${baseBranch}`, commit: await clone.syncToBase() }),
+    runLog: (ticketId, record) => {
+      mkdirSync(paths.logs, { recursive: true });
+      appendFileSync(path.join(paths.logs, `${ticketId.replace(/[^0-9A-Za-z_-]/g, '_')}.jsonl`), JSON.stringify({ ts: new Date().toISOString(), ...record }) + '\n');
+    },
+    logger,
+  });
+  const authMonitor = new ClaudeAuthMonitor({
+    run,
+    command: config.agent.command,
+    warnDays: config.agent.loginWarnDays,
+    notifier: mailbox,
+    subjectPrefix: config.mailbox.subjectPrefix,
+    logger,
+  });
+  const worker = new Worker({
+    inbox,
+    workflow,
+    logger,
+    timezone: config.timezone,
+    runWindow: runWindowOf(config),
+    noNewPhaseAfter: config.schedule.noNewPhaseAfter,
+    // No event is claimed while the login cannot work: it would only burn attempts.
+    modelUnavailable: () => authMonitor.status?.problem ?? null,
+    notifier: mailbox,
+    subjectPrefix: config.mailbox.subjectPrefix,
+    tickMs: deps.workerTickMs,
+    stopTimeoutMs: deps.workerStopTimeoutMs,
+    abortRunning: () => shutdown.abort(),
+  });
+  let heartbeatReadFailed = false;
+  const heartbeat = (): WorkerHeartbeat | null => {
+    try {
+      return { ...worker.snapshot(), blockedCount: store.countInState('BLOCKED'), deadLetterCount: inbox.deadLetterCount() };
+    } catch (err) {
+      // The database may be unavailable; the heartbeat still goes out. Logged once, not every beat.
+      if (!heartbeatReadFailed) logger.warn('heartbeat.worker-read-failed', errorFields(err));
+      heartbeatReadFailed = true;
+      return null;
+    }
+  };
+  logger.info('workflow.ready', { sandbox: config.sandbox, mailbox: 'local', base: `${remote}/${baseBranch}` });
+  return { worker, mailbox, authMonitor, heartbeat };
+}
+
+/** The run window with the holidays folded in: a holiday counts as outside it, so nothing is polled or started that day. */
+function runWindowOf(config: Config): RunWindow {
+  return { ...config.schedule.runWindow, holidays: config.schedule.holidays };
 }
 
 /** Starts the heartbeat when configured. Its failures are logged, never thrown. */
@@ -159,6 +362,8 @@ function startHeartbeat(
   inbox: Inbox,
   logger: Logger,
   deps: OrchestratorDeps,
+  claudeAuth: () => ClaudeAuthStatus | null = () => null,
+  worker: () => WorkerHeartbeat | null = () => null,
 ): Heartbeat | undefined {
   const target = heartbeatTarget(config);
   if (!target || !adapters.statusPublisher) return undefined;
@@ -190,12 +395,26 @@ function startHeartbeat(
         poller: poller.snapshot(),
         pendingCount,
         heartbeatPatExpiresInDays: patExpiryStatus(target.auth.expiresAt, warnDays, now).daysLeft,
+        claudeAuth: claudeAuth(),
+        worker: worker(),
       });
     },
   });
   heartbeat.start();
   logger.info('heartbeat.started', { intervalSeconds: target.intervalSeconds });
   return heartbeat;
+}
+
+/** Stops what a failed startup had already started. Never throws: the caller still has to close and release. */
+async function stopQuietly(logger: Logger, built: BuiltWorker | undefined, poller: AssignmentPoller | undefined, heartbeat: Heartbeat | undefined): Promise<void> {
+  const steps: Array<() => unknown> = [() => built?.authMonitor.stop(), () => built?.worker.stop(), () => poller?.stop(), () => heartbeat?.stop()];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (err) {
+      logger.error('orchestrator.cleanup-failed', errorFields(err));
+    }
+  }
 }
 
 /** Full startup: lock, database, secrets, preflight, poller. On any failure everything acquired is released. */
@@ -205,12 +424,21 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
     deps.logger ?? createJsonlLogger({ dir: paths.logs, level: process.env.TICKET_AGENT_LOG_LEVEL === 'debug' ? 'debug' : 'info' });
   let release: () => void;
   try {
+    try {
+      assertNoApiKey(deps.env ?? process.env);
+    } catch (err) {
+      throw new StartupError((err as Error).message);
+    }
     release = acquireLock(paths.lockFile);
   } catch (err) {
     logger.error('orchestrator.start-failed', errorFields(err));
     throw err;
   }
   let db: DatabaseSync | undefined;
+  // Hoisted so a failure after they started still stops them before the database closes.
+  let built: BuiltWorker | undefined;
+  let poller: AssignmentPoller | undefined;
+  let heartbeat: Heartbeat | undefined;
   try {
     logger.info('orchestrator.starting', { profile: config.profile, pid: process.pid });
     if (deps.packageDir) warnIfHooksMissing(deps.packageDir, logger);
@@ -225,34 +453,73 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
       run: deps.run,
     });
     await preflight(config, adapters, logger);
+    // Built before the poller starts, so a configuration error leaves nothing running.
+    built = buildWorker({ config, baseDir, paths, adapters, db, inbox, logger, deps });
+    const startedWorker = built;
+    logger.info('orchestrator.mode', {
+      mode: config.sandbox ? 'sandbox' : 'live',
+      mailbox: config.mailbox.adapter,
+      workflow: built ? 'enabled' : 'disabled',
+    });
+    if (built) {
+      // Startup check; problems are logged and sent as a notice, then re-checked (every 5 min while broken, else daily).
+      const auth = await built.authMonitor.check();
+      if (auth?.problem === 'not-runnable') {
+        throw new StartupError(`"${config.agent.command} auth status" could not be run. Set agent.command to the Claude Code executable.`);
+      }
+      built.authMonitor.start();
+    }
 
-    const poller = new AssignmentPoller({
+    poller = new AssignmentPoller({
       reader: adapters.workItems,
       inbox,
       logger,
       timezone: config.timezone,
-      // A holiday counts as outside the run window: nothing is polled or started that day.
-      runWindow: { ...config.schedule.runWindow, holidays: config.schedule.holidays },
+      runWindow: runWindowOf(config),
       intervalSeconds: config.polling.intervalSeconds,
       patExpiry: { expiresAt: config.workItems.auth.expiresAt, warnDays: config.auth.expiryWarnDays },
     });
     poller.start();
     logger.info('orchestrator.started', { intervalSeconds: config.polling.intervalSeconds });
 
-    const heartbeat = startHeartbeat(config, adapters, poller, inbox, logger, deps);
+    built?.worker.start();
+    if (built && config.schedule.startupEmail) {
+      await built.mailbox
+        .notify('startup', `${config.mailbox.subjectPrefix} Running`, `<p>The agent started${config.sandbox ? ' in sandbox mode' : ''}.</p>`)
+        .catch((err: unknown) => logger.warn('notify.failed', errorFields(err)));
+    }
+
+    heartbeat = startHeartbeat(
+      config,
+      adapters,
+      poller,
+      inbox,
+      logger,
+      deps,
+      () => startedWorker?.authMonitor.status ?? null,
+      () => startedWorker?.heartbeat() ?? null,
+    );
+    const runningHeartbeat = heartbeat;
     // Registered before runUntilStopped sees `halted`, so 'halted' is recorded before stop() runs.
-    void poller.halted.then((reason) => heartbeat?.halt(reason));
+    void poller.halted.then((reason) => runningHeartbeat?.halt(reason));
 
     const openDb = db;
     const releaseLock = release;
+    const runningPoller = poller;
     let stopping: Promise<void> | undefined;
     const shutdown = async () => {
       try {
-        await poller.stop();
+        try {
+          startedWorker?.authMonitor.stop();
+          // The event in progress may finish, within the worker's stop bound; past it its children are killed.
+          await startedWorker?.worker.stop();
+        } finally {
+          await runningPoller.stop();
+        }
       } finally {
         try {
           // Best effort and bounded; before closing the database, which the status reads.
-          await heartbeat?.stop();
+          await runningHeartbeat?.stop();
         } catch {
           // stop() never rejects; guarded anyway so the database always closes and the lock is always freed.
         }
@@ -268,12 +535,14 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
       }
     };
     return {
-      halted: poller.halted,
+      halted: runningPoller.halted,
       stop: () => (stopping ??= shutdown()),
     };
   } catch (err) {
     logger.error('orchestrator.start-failed', errorFields(err));
     try {
+      // Whatever started before the failure stops first: nothing may touch the database once it is closed.
+      await stopQuietly(logger, built, poller, heartbeat);
       db?.close();
     } finally {
       release();

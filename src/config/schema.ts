@@ -1,11 +1,12 @@
 import { z } from 'zod';
 
 /**
- * Config schema. Sections used by M0 (owner, workItems, codeHost identity,
- * polling, schedule.runWindow, auth, and heartbeat when enabled) are validated
- * strictly. Sections that later milestones consume (mailbox, design, app,
- * stack, workflow) are validated for shape only, so an M0 install can keep
- * their placeholders.
+ * Config schema. Unknown keys fail validation (a typo such as "sandbx" is not
+ * ignored) at the top level and in `agent`, `heartbeat`, the local mailbox and
+ * `codeHost.clone`. Every other section is checked for the fields and value
+ * formats the agent reads, but extra keys in it are ignored. Sections for
+ * later milestones (the graph mailbox, design, app, M2+ workflow limits) are
+ * validated for shape only, so an install can keep their placeholders.
  */
 
 const hhmm = z
@@ -108,6 +109,51 @@ const heartbeatDisabled = z
 
 const heartbeat = z.discriminatedUnion('enabled', [heartbeatEnabled, heartbeatDisabled]);
 
+/** Microsoft Graph mailbox (deferred: needs admin consent for the mail scopes). Validated for shape only. */
+const mailboxGraph = z.object({
+  adapter: z.literal('graph'),
+  tenantId: z.string(),
+  appId: z.string(),
+  subjectPrefix: z.string().min(1),
+  auth: z.object({ secretRef: z.string() }),
+});
+
+/**
+ * Local mailbox: gate emails are written as files under
+ * `data/<owner-hash>/mailbox/outbox/`, and the owner replies with the
+ * `reply` command, which writes the reply under `mailbox/replies/`.
+ */
+const mailboxLocal = z
+  .object({
+    adapter: z.literal('local'),
+    subjectPrefix: z.string().min(1),
+  })
+  .strict();
+
+export type MailboxConfig = z.infer<typeof mailboxGraph> | z.infer<typeof mailboxLocal>;
+
+/** How the orchestrator runs `claude -p`. */
+const agent = z
+  .object({
+    /**
+     * Program to spawn, without a shell: "claude" (looked up on PATH) or a full path. The scheduled
+     * task's PATH can differ from an interactive shell's, so on the runner use the full path of
+     * claude.exe. A .cmd/.bat shim cannot be spawned without a shell and is refused.
+     */
+    command: z
+      .string()
+      .min(1)
+      .refine((c) => !/\.(cmd|bat)$/i.test(c), { message: 'a .cmd/.bat shim needs a shell; point to claude.exe instead' })
+      .default('claude'),
+    /** Upper bound for one run, in minutes. */
+    runTimeoutMinutes: z.number().int().min(1).max(240).default(30),
+    /** Optional model alias or id passed as --model. */
+    model: z.string().min(1).optional(),
+    /** Warn (log, notice, heartbeat) this many days before the Claude login expires. */
+    loginWarnDays: z.number().int().min(0).max(60).default(3),
+  })
+  .strict();
+
 export type HeartbeatConfig = z.infer<typeof heartbeatEnabled>;
 
 const timeRange = z
@@ -121,6 +167,13 @@ export const configSchema = z
     /** Globs of binary files the forbidden-terms hooks may skip (their paths are still checked). */
     forbiddenTermsBinaryAllow: z.array(z.string().min(1)).optional(),
     timezone: ianaTimezone,
+    /**
+     * Sandbox: every work-item write (state, estimate, range, hours, comment)
+     * is recorded in the local `sandbox_writes` table and logged instead of
+     * being sent. Reads still go to the tracker. Required, with no default:
+     * live mode is never reached by leaving the key out.
+     */
+    sandbox: z.boolean({ error: 'set "sandbox": true (record tracker writes locally) or false (live)' }),
     owner: z.object({
       email: z.email(),
       // A personal login, or an Enterprise Managed User login: "<handle>_<shortcode>".
@@ -154,19 +207,46 @@ export const configSchema = z
     codeHost: z.object({
       adapter: z.literal('github'),
       repo: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'expected "<owner>/<repo>"'),
-      git: z.object({
-        baseBranch: z.string().min(1),
-        protectedBranches: z.array(z.string().min(1)),
-        branchPattern: z.string().min(1),
-      }),
+      /**
+       * The agent's own clone, under workspace/<owner-hash>/clone. Required to run the workflow.
+       * `url` is cloned with `--origin <git.remote>`; `reference` is an optional existing clone
+       * to borrow objects from, only ever read.
+       */
+      clone: z
+        .object({
+          // Credentials never go in the URL: they would land in .git/config, logs and errors.
+          url: z
+            .string()
+            .min(1)
+            .refine((u) => !/^[a-z][a-z0-9+.-]*:\/\/[^/@\s]*@/i.test(u), {
+              message: 'must not carry credentials ("user@" or "user:token@"); use the system credential manager',
+            }),
+          reference: z.string().min(1).optional(),
+        })
+        .strict()
+        .optional(),
+      git: z
+        .object({
+          /**
+           * Remote the base branch is read from (`<remote>/<baseBranch>`), and from M2 the one
+           * ticket branches are pushed to. Optional here, but required by the workflow
+           * (checked when the worker is built).
+           */
+          remote: z.string().min(1).optional(),
+          baseBranch: z.string().min(1),
+          protectedBranches: z.array(z.string().min(1)),
+          /** Remotes nothing may ever be pushed to, whatever the branch (e.g. a mirror that feeds a pipeline). */
+          protectedRemotes: z.array(z.string().min(1)).default([]),
+          branchPattern: z.string().min(1),
+        })
+        .refine((g) => !g.remote || !g.protectedRemotes.includes(g.remote), {
+          message: 'codeHost.git.remote must not be one of codeHost.git.protectedRemotes',
+          path: ['remote'],
+        }),
     }),
-    mailbox: z.object({
-      adapter: z.literal('graph'),
-      tenantId: z.string(),
-      appId: z.string(),
-      subjectPrefix: z.string().min(1),
-      auth: z.object({ secretRef: z.string() }),
-    }),
+    mailbox: z.discriminatedUnion('adapter', [mailboxGraph, mailboxLocal]),
+    // prefault: a missing section is parsed as {}, so the field defaults above are the only defaults.
+    agent: agent.prefault({}),
     design: z.object({ adapter: z.literal('figma-mcp') }),
     app: z.object({
       workdir: z.string(),
@@ -180,6 +260,7 @@ export const configSchema = z
       noNewPhaseAfter: hhmm,
       startupEmail: z.boolean(),
       startupGraceMinutes: z.number().int().min(0),
+      /** Reserved (still accepted): the Claude login is checked at startup and every 24 h instead. */
       authCheckAt: hhmm,
       digestAt: hhmm,
       workDays: z.array(day).min(1),
@@ -191,6 +272,9 @@ export const configSchema = z
     /** Outbound liveness status for the owner. Omitted means disabled. */
     heartbeat: heartbeat.optional(),
     workflow: z.object({
+      /** Gate 1 answer rounds (re-analyses) before the owner must APPROVE or REJECT. */
+      maxAnswerRounds: z.number().int().min(1).max(10).default(3),
+      // Reserved for M2+ (still accepted, not yet read): review, fix, owner-change and worktree limits.
       maxReviewRounds: z.number().int().min(1),
       maxFixCycles: z.number().int().min(1),
       maxOwnerChanges: z.number().int().min(0),

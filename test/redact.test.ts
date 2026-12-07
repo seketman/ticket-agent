@@ -31,6 +31,16 @@ describe('secret redaction', () => {
     expect(text).toContain('Basic [redacted]');
   });
 
+  it('the logger scrubs credentials embedded in a URL', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'ta-log-'));
+    dirs.push(dir);
+    const logger = createJsonlLogger({ dir, console: false });
+    logger.error('git.failed', { error: "fatal: unable to access 'https://bot:url-token-xyz@host.example/r.git/'" });
+    const text = readFileSync(path.join(dir, 'orchestrator.jsonl'), 'utf8');
+    expect(text).not.toContain('url-token-xyz');
+    expect(text).toContain('https://[redacted]@host.example/r.git/');
+  });
+
   it('the process-wide redactor (used for top-level CLI errors) covers both forms', () => {
     const message = `failed with ${PAT}; header Basic ${BASIC}`;
     expect(redactText(message)).toBe(message); // nothing registered yet

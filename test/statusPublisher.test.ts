@@ -17,6 +17,8 @@ const status: HeartbeatStatus = {
   poller: { lastPollAt: null, lastPollOk: null, consecutiveAuthFailures: 0, insideRunWindow: true, patExpiresInDays: 30 },
   inbox: { pendingCount: 0 },
   heartbeat: { patExpiresInDays: 60 },
+  claudeAuth: null,
+  worker: null,
 };
 
 interface Call {

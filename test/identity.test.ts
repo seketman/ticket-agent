@@ -19,6 +19,12 @@ function adapters(devopsUser: string | Error, ghLogin: string | Error, missing: 
       missingFields: async () => missing,
       findNewAssignments: async () => [],
     },
+    workItemDetails: {
+      getWorkItem: async () => {
+        throw new Error('not used');
+      },
+      getRange: async () => null,
+    },
     codeHost: {
       activeLogin: async () => {
         if (ghLogin instanceof Error) throw ghLogin;

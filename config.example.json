@@ -3,6 +3,7 @@
   "forbiddenTerms": ["<client-name>", "<product-name>", "<employer-name>"],
   "forbiddenTermsBinaryAllow": [],
   "timezone": "<iana-timezone>",
+  "sandbox": true,
   "owner": {
     "email": "<owner@domain>",
     "githubAccount": "<gh-login>"
@@ -30,15 +31,20 @@
   "codeHost": {
     "adapter": "github",
     "repo": "<org>/<repo>",
-    "git": { "baseBranch": "develop", "protectedBranches": ["develop", "qa", "main"], "branchPattern": "feature/{id}-{slug}" }
+    "clone": { "url": "<clone-url-of-the-code-host-repo>", "reference": "<optional: path of an existing clone to borrow objects from>" },
+    "git": {
+      "remote": "<remote-for-ticket-branches>",
+      "baseBranch": "develop",
+      "protectedBranches": ["develop", "qa", "main"],
+      "protectedRemotes": ["<remote-that-must-never-be-pushed-to>"],
+      "branchPattern": "reqs/{id}_{slug}"
+    }
   },
   "mailbox": {
-    "adapter": "graph",
-    "tenantId": "<tenant>",
-    "appId": "<app-registration-id>",
-    "subjectPrefix": "[Ticket Agent]",
-    "auth": { "secretRef": "dpapi:graph" }
+    "adapter": "local",
+    "subjectPrefix": "[Ticket Agent]"
   },
+  "agent": { "command": "claude", "runTimeoutMinutes": 30, "loginWarnDays": 3 },
   "design": { "adapter": "figma-mcp" },
   "app": {
     "workdir": "<path>",
@@ -73,6 +79,7 @@
     "auth": { "secretRef": "dpapi:heartbeat", "expiresAt": "<yyyy-MM-dd>" }
   },
   "workflow": {
+    "maxAnswerRounds": 3,
     "maxReviewRounds": 5,
     "maxFixCycles": 3,
     "maxOwnerChanges": 5,

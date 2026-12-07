@@ -56,6 +56,12 @@ function formatAge(seconds) {
   return `${(seconds / 3600).toFixed(1)}h`;
 }
 
+/** "last event 5m ago", or undefined when the worker never handled one (or the value is not a date). */
+function lastHandled(iso, now) {
+  const at = Date.parse(iso);
+  return Number.isNaN(at) ? undefined : `last event ${formatAge((now.getTime() - at) / 1000)} ago`;
+}
+
 /**
  * The decision, as a pure function: exit code and a one-line summary.
  * 0 running and fresh; 1 stale; 2 halted or stopped; 3 unreadable status.
@@ -74,6 +80,13 @@ export function evaluateStatus(status, { now, maxAgeSeconds }) {
     status.poller?.consecutiveAuthFailures > 0 ? `auth failures ${sanitize(status.poller.consecutiveAuthFailures)}` : undefined,
     status.poller?.patExpiresInDays != null ? `DevOps PAT ${sanitize(status.poller.patExpiresInDays)}d` : undefined,
     status.heartbeat?.patExpiresInDays != null ? `heartbeat PAT ${sanitize(status.heartbeat.patExpiresInDays)}d` : undefined,
+    status.claudeAuth?.ok === false ? `Claude login ${sanitize(status.claudeAuth.problem ?? 'problem')}` : undefined,
+    status.claudeAuth?.ok === true && status.claudeAuth.warning ? `Claude login ${sanitize(status.claudeAuth.warning)}` : undefined,
+    status.claudeAuth?.ok === true && status.claudeAuth.daysLeft != null ? `Claude login ${sanitize(status.claudeAuth.daysLeft)}d` : undefined,
+    status.worker?.pausedFor ? `worker PAUSED (${sanitize(status.worker.pausedFor)})` : undefined,
+    status.worker?.blockedCount > 0 ? `blocked ${sanitize(status.worker.blockedCount)}` : undefined,
+    status.worker?.deadLetterCount > 0 ? `dead letters ${sanitize(status.worker.deadLetterCount)}` : undefined,
+    lastHandled(status.worker?.lastHandledAt, now),
   ].filter(Boolean);
   const suffix = details.length ? `; ${details.join(', ')}` : '';
 

@@ -22,6 +22,18 @@ describe('config validation', () => {
     expect(cfg.schedule.runWindow.start).toBe('08:00');
   });
 
+  it('fills agent defaults from the field defaults, whether the section is missing or partial, and keeps it strict', () => {
+    const missing = validRawConfig();
+    delete missing.agent;
+    expect(parseConfig(missing).agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, loginWarnDays: 3 });
+    const partial = validRawConfig();
+    partial.agent = { model: 'sonnet' };
+    expect(parseConfig(partial).agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, loginWarnDays: 3, model: 'sonnet' });
+    const typo = validRawConfig();
+    typo.agent = { comand: 'claude' };
+    expect(() => parseConfig(typo)).toThrow(/comand/);
+  });
+
   it('rejects config.example.json as-is, naming every placeholder M0 needs', () => {
     const raw = validRawConfig();
     const example = JSON.parse(JSON.stringify(raw));

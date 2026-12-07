@@ -1,6 +1,6 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
-import { scrubSecrets, secretVariants } from './redact.js';
+import { scrubSecrets, scrubUrlCredentials, secretVariants } from './redact.js';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -30,7 +30,8 @@ export function createJsonlLogger(options: JsonlLoggerOptions = {}): Logger {
   if (dir) mkdirSync(dir, { recursive: true });
   const secrets = new Set<string>();
 
-  const scrub = (line: string) => scrubSecrets(line, secrets);
+  // URL credentials are scrubbed too: a git or HTTP error may echo "https://user:token@host".
+  const scrub = (line: string) => scrubUrlCredentials(scrubSecrets(line, secrets));
 
   const write = (lvl: LogLevel, event: string, data?: Record<string, unknown>) => {
     if (ORDER[lvl] < ORDER[level]) return;

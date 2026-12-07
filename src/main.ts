@@ -6,12 +6,28 @@ import { defaultConfigPath, loadConfig } from './config/load.js';
 import { warnIfHooksMissing } from './core/hooksCheck.js';
 import { dataPaths } from './core/ownerHash.js';
 import { createJsonlLogger } from './logging/logger.js';
-import { redactText } from './logging/redact.js';
+import { printable, redactText } from './logging/redact.js';
 import type { Config } from './config/schema.js';
 import { heartbeatTarget } from './core/heartbeat.js';
 import { patExpiryStatus } from './core/patExpiry.js';
-import { type Adapters, buildAdapters, createSecretStore, EXIT_HALTED, preflight, runUntilStopped, startOrchestrator } from './orchestrator.js';
+import { assertNoApiKey, describeClaudeAuth, readClaudeAuth } from './core/claudeAuth.js';
+import { runProcess } from './core/process.js';
+import {
+  type Adapters,
+  assertAgentCommand,
+  buildAdapters,
+  createSecretStore,
+  EXIT_HALTED,
+  preflight,
+  runUntilStopped,
+  startOrchestrator,
+} from './orchestrator.js';
+import { localMailboxPaths, writeLocalReply } from './adapters/local/mailbox.js';
+import { SandboxWorkItemWriter } from './adapters/sandbox/workItemWriter.js';
 import { DpapiSecretBackend } from './secrets/dpapi.js';
+import { openDatabase, openDatabaseReadOnly } from './storage/db.js';
+import { Inbox } from './storage/inbox.js';
+import { TicketStore } from './storage/ticketStore.js';
 import { SECRET_NAME, secretValueProblem } from './secrets/secretStore.js';
 
 /** The package root, from dist/main.js or src/main.ts alike. */
@@ -24,6 +40,9 @@ Commands:
   check               Run the startup checks, list current new assignments and, when the heartbeat is
                       enabled, check that its token can read the status repo; writes nothing
   secret set <name>   Store a secret for "dpapi:<name>" refs (Windows only); reads the value from a hidden prompt or stdin
+  reply <id> <text>   Answer the open gate of work item <id> (local mailbox only), e.g. "reply 123 APPROVE";
+                      use "-" as the text to read a multi-line reply from stdin
+  status              List the tickets the agent knows, their open gates, ranges and sandbox writes; changes nothing
 
 Options:
   --config <path>     Config file (default: $TICKET_AGENT_CONFIG or ./config.local.json)
@@ -47,6 +66,10 @@ async function main(argv: string[]): Promise<number> {
       return start(configPath);
     case 'check':
       return check(configPath);
+    case 'reply':
+      return reply(configPath, rest);
+    case 'status':
+      return status(configPath);
     case 'secret':
       if (rest[0] === 'set' && rest[1]) return setSecret(configPath, rest[1]);
       process.stderr.write('Usage: ticket-agent secret set <name>\n');
@@ -59,7 +82,7 @@ async function main(argv: string[]): Promise<number> {
 
 async function start(configPath: string): Promise<number> {
   const { config, baseDir } = loadConfig(configPath);
-  const orchestrator = await startOrchestrator(config, baseDir, { packageDir: PACKAGE_DIR });
+  const orchestrator = await startOrchestrator(config, baseDir, { packageDir: PACKAGE_DIR, configFile: path.resolve(configPath) });
   const code = await runUntilStopped(orchestrator);
   if (code === EXIT_HALTED) {
     process.stderr.write('The orchestrator halted by itself (see the log, e.g. auth.pat-expired); exiting with a failure.\n');
@@ -67,17 +90,92 @@ async function start(configPath: string): Promise<number> {
   return code;
 }
 
+/** Writes the owner's reply to a ticket's open gate into the local mailbox. */
+async function reply(configPath: string, args: string[]): Promise<number> {
+  const [id, ...words] = args;
+  if (!id || !/^\d+$/.test(id) || !words.length) {
+    process.stderr.write('Usage: ticket-agent reply <work-item-id> <text>   (use "-" to read the text from stdin)\n');
+    return 1;
+  }
+  const { config, baseDir } = loadConfig(configPath);
+  if (config.mailbox.adapter !== 'local') {
+    process.stderr.write('"reply" only works with mailbox.adapter = "local"; answer the gate email instead.\n');
+    return 1;
+  }
+  const text = words.length === 1 && words[0] === '-' ? await readStdin() : words.join(' ');
+  if (!text.trim()) throw new Error('Empty reply; nothing was written.');
+  const paths = dataPaths(baseDir, config.owner.email);
+  const db = openDatabase(paths.stateDb);
+  try {
+    const gate = new TicketStore(db).openGateForTicket(id);
+    if (!gate || !gate.gateMessageId || !gate.conversationId || !gate.subject) {
+      process.stderr.write(`Work item ${id} has no open gate waiting for a reply.\n`);
+      return 1;
+    }
+    writeLocalReply(
+      localMailboxPaths(paths.root),
+      { gateMessageId: gate.gateMessageId, conversationId: gate.conversationId, subject: gate.subject },
+      config.owner.email,
+      text,
+    );
+    process.stdout.write(`Reply to the ${gate.gate} gate of #${id} written; the running agent picks it up on its next tick.\n`);
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+const describeMode = (config: Config) =>
+  `Mode: ${config.sandbox ? 'sandbox (tracker writes recorded locally, never sent)' : 'live (tracker writes are sent)'}; mailbox: ${config.mailbox.adapter}\n`;
+
+/** Read-only view of the state database: opened read-only, never migrated. */
+async function status(configPath: string): Promise<number> {
+  const { config, baseDir } = loadConfig(configPath);
+  const paths = dataPaths(baseDir, config.owner.email);
+  const db = openDatabaseReadOnly(paths.stateDb);
+  try {
+    const store = new TicketStore(db);
+    const writes = new SandboxWorkItemWriter(db, { info: () => {} });
+    process.stdout.write(describeMode(config));
+    const tickets = store.list();
+    if (!tickets.length) process.stdout.write('No tickets yet.\n');
+    for (const t of tickets) {
+      const slot = store.slot(t.id);
+      const gate = store.openGateForTicket(t.id);
+      process.stdout.write(`#${t.id} ${t.state}${t.state === 'BLOCKED' ? ` (was ${t.previousState}, step ${t.failedStep})` : ''} — ${printable(t.title)}\n`);
+      if (slot) process.stdout.write(`    range ${slot.status}: ${slot.start} → ${slot.finish} (${slot.hours} h)\n`);
+      if (gate) process.stdout.write(`    open ${gate.gate} gate${gate.gateMessageId ? '' : ' (not sent yet)'}\n`);
+      for (const w of writes.list(t.id)) process.stdout.write(`    sandbox ${w.operation} ${printable(JSON.stringify(w.payload))}\n`);
+    }
+    const dead = new Inbox(db).deadLetters();
+    if (dead.length) process.stdout.write(`${dead.length} dead-lettered inbox event(s): ${dead.map((e) => `${e.kind}:${e.sourceId}`).join(', ')}\n`);
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+/** The whole of stdin, as text. */
+async function readStdin(): Promise<string> {
+  let data = '';
+  for await (const chunk of process.stdin) data += chunk;
+  return data;
+}
+
 async function check(configPath: string): Promise<number> {
   const { config, baseDir } = loadConfig(configPath);
   const paths = dataPaths(baseDir, config.owner.email);
   const logger = createJsonlLogger({ console: true });
   warnIfHooksMissing(PACKAGE_DIR, logger);
+  process.stdout.write(describeMode(config));
+  assertNoApiKey(process.env);
   const adapters = await buildAdapters(config, createSecretStore(paths), logger);
   await preflight(config, adapters, logger);
   const items = await adapters.workItems.findNewAssignments();
   process.stdout.write(`Checks passed. ${items.length} new assignment(s) for the owner right now:\n`);
   for (const i of items) process.stdout.write(`  #${i.id} [${i.type}] ${i.title}\n`);
-  return (await checkHeartbeat(config, adapters)) ? 0 : 1;
+  const heartbeatOk = await checkHeartbeat(config, adapters);
+  return heartbeatOk && (await checkClaudeLogin(config)) ? 0 : 1;
 }
 
 /** Read-only: never publishes. True when the heartbeat is disabled or its token can read a private status repo. */
@@ -107,6 +205,28 @@ async function checkHeartbeat(config: Config, adapters: Adapters): Promise<boole
   const warning = expiry.status === 'expiring' ? ` Its token expires in ${expiry.daysLeft} day(s).` : '';
   process.stdout.write(`Heartbeat: ok. The token can read ${target.repo}; status file ${target.path}.${warning}\n`);
   return true;
+}
+
+/**
+ * Reads the Claude login the model runs will use. A problem fails `check` only
+ * when the workflow is enabled (local mailbox); an expiring login only warns.
+ */
+async function checkClaudeLogin(config: Config): Promise<boolean> {
+  const workflowOn = config.mailbox.adapter === 'local';
+  try {
+    assertAgentCommand(config.agent.command);
+  } catch (err) {
+    process.stdout.write(`Claude login: failed. ${(err as Error).message}\n`);
+    return !workflowOn;
+  }
+  const status = await readClaudeAuth(runProcess, config.agent.command, new Date(), config.agent.loginWarnDays);
+  if (!status) {
+    process.stdout.write('Claude login: failed. The check was aborted.\n');
+    return false;
+  }
+  process.stdout.write(`Claude login: ${status.ok ? (status.warning ? 'warning. ' : '') : 'failed. '}${describeClaudeAuth(status)}.\n`);
+  // A command that cannot run at all fails `check` whatever the mailbox: startup refuses it too.
+  return status.ok || (!workflowOn && status.problem !== 'not-runnable');
 }
 
 async function setSecret(configPath: string, name: string): Promise<number> {
@@ -142,11 +262,7 @@ async function setSecret(configPath: string, name: string): Promise<number> {
 /** Hidden prompt on a TTY; otherwise the whole of stdin. */
 async function readSecretValue(prompt: string): Promise<string> {
   const stdin = process.stdin;
-  if (!stdin.isTTY) {
-    let data = '';
-    for await (const chunk of stdin) data += chunk;
-    return data;
-  }
+  if (!stdin.isTTY) return readStdin();
   process.stdout.write(prompt);
   stdin.setRawMode(true);
   stdin.setEncoding('utf8');

@@ -12,11 +12,19 @@ export interface DataPaths {
   logs: string;
   secrets: string;
   lockFile: string;
+  /** The agent's git workspace, outside data/ so model runs may work there. */
+  workspace: string;
+  /** The agent's own clone of the project repo. */
+  clone: string;
 }
 
 export function dataPaths(baseDir: string, ownerEmail: string): DataPaths {
-  const root = path.join(baseDir, 'data', ownerHash(ownerEmail));
+  const hash = ownerHash(ownerEmail);
+  const root = path.join(baseDir, 'data', hash);
+  const workspace = path.join(baseDir, 'workspace', hash);
   return {
+    workspace,
+    clone: path.join(workspace, 'clone'),
     root,
     stateDb: path.join(root, 'state.db'),
     logs: path.join(root, 'logs'),

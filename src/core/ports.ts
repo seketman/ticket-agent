@@ -3,13 +3,16 @@
  * config. Each port is split into the slice a milestone needs, so an adapter
  * implements exactly what it supports and nothing is faked.
  *
- * M0 implements `WorkItemReader` (Azure DevOps), `CodeHostIdentity` (GitHub)
- * and `StatusPublisher` (GitHub Contents API, for the heartbeat).
- * Everything else is declared here and implemented in later milestones.
+ * Implemented: `WorkItemReader`, `WorkItemDetailReader` and `WorkItemWriter`
+ * (Azure DevOps; a sandbox writer records instead of sending),
+ * `CodeHostIdentity` and `StatusPublisher` (GitHub), and `ApprovalMailbox` /
+ * `Notifier` (the local mailbox; Graph is deferred). The rest is declared here
+ * for later milestones.
  */
 
 // Type-only, so erased at runtime: no import cycle with poller.ts, which imports this module.
 import type { PollerHaltReason } from './poller.js';
+import type { ClaudeAuthProblem, ClaudeAuthWarning } from './claudeAuth.js';
 
 // ---------------------------------------------------------------- work items
 
@@ -209,6 +212,25 @@ export interface HeartbeatStatus {
   };
   inbox: { pendingCount: number | null };
   heartbeat: { patExpiresInDays: number | null };
+  /** Last Claude login check; null before the first one or when the workflow is off. Never the account itself. */
+  claudeAuth: { ok: boolean; problem: ClaudeAuthProblem | null; warning: ClaudeAuthWarning | null; daysLeft: number | null } | null;
+  /** The worker; null when the workflow is off (or its counters could not be read). */
+  worker: WorkerHeartbeat | null;
+}
+
+/** Why the worker claims nothing: fixed codes only, so the heartbeat never carries free text. */
+export const WORKER_PAUSE_REASONS = ['claude-auth', 'repo-unavailable'] as const;
+export type WorkerPauseReason = (typeof WORKER_PAUSE_REASONS)[number];
+
+/** The worker's part of the heartbeat: codes and counters, never ticket ids, titles or errors. */
+export interface WorkerHeartbeat {
+  pausedFor: WorkerPauseReason | null;
+  /** Tickets waiting on the owner's RETRY. */
+  blockedCount: number;
+  /** Events ever dead-lettered. */
+  deadLetterCount: number;
+  /** ISO 8601, UTC: when the last event finished being handled (done or failed). */
+  lastHandledAt: string | null;
 }
 
 /** Writes the heartbeat status somewhere the owner can read it without an inbound port. */

@@ -30,7 +30,24 @@ export function registerSecret(secret: string): void {
   for (const v of secretVariants(secret)) registered.add(v);
 }
 
-/** Applies the process-wide redactor. */
+/** Credentials embedded in a URL ("https://user:token@host") become "https://[redacted]@host". */
+export function scrubUrlCredentials(text: string): string {
+  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1[redacted]@');
+}
+
+/** Applies the process-wide redactor, plus URL credentials. */
 export function redactText(text: string): string {
-  return scrubSecrets(text, registered);
+  return scrubUrlCredentials(scrubSecrets(text, registered));
+}
+
+/** A short, redacted excerpt of external output (git or model stderr) for errors, logs and emails. */
+export const EXCERPT_CHARS = 300;
+export function excerpt(text: string, max = EXCERPT_CHARS): string {
+  const clean = redactText(text).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim();
+  return clean.length > max ? `…${clean.slice(-max)}` : clean;
+}
+
+/** Text from the tracker or the model, made safe for a terminal: control characters (and so escape sequences) become "?". */
+export function printable(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, '?');
 }

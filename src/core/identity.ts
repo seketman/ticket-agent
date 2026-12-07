@@ -17,7 +17,9 @@ const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLow
 /**
  * Every credential must prove it belongs to the owner. Throws
  * IdentityMismatchError listing every mismatch (all checks run, so one start
- * attempt reports everything wrong). Graph `/me` joins in M1.
+ * attempt reports everything wrong). The Graph mailbox's `/me` joins when
+ * that adapter exists (deferred: design open item 1); the local mailbox has no
+ * credential to check.
  */
 export async function verifyOwnerIdentity(
   owner: OwnerIdentity,

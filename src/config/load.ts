@@ -20,7 +20,7 @@ export interface LoadedConfig {
   baseDir: string;
 }
 
-/** Fields M0 actually uses: they must not still hold `<placeholder>` values. */
+/** Fields the agent uses: they must not still hold `<placeholder>` values. */
 const REQUIRED_REAL_VALUES: ReadonlyArray<readonly string[]> = [
   ['timezone'],
   ['owner', 'email'],
@@ -30,6 +30,10 @@ const REQUIRED_REAL_VALUES: ReadonlyArray<readonly string[]> = [
   ['workItems', 'auth', 'secretRef'],
   ['workItems', 'auth', 'expiresAt'],
   ['codeHost', 'repo'],
+  // Optional; a value that is still a placeholder is an error.
+  ['codeHost', 'clone', 'url'],
+  ['codeHost', 'clone', 'reference'],
+  ['codeHost', 'git', 'remote'],
 ];
 
 /** Checked only while `heartbeat.enabled` is true: a disabled heartbeat may keep its placeholders. */
@@ -60,6 +64,10 @@ export function findPlaceholders(raw: unknown): string[] {
     if (typeof value === 'string' && PLACEHOLDER.test(value)) {
       problems.push(`${keys.join('.')}: still a placeholder ("${value}"); set the real value in config.local.json`);
     }
+  }
+  const remotes = getPath(raw, ['codeHost', 'git', 'protectedRemotes']);
+  if (Array.isArray(remotes) && remotes.some((r) => typeof r === 'string' && PLACEHOLDER.test(r))) {
+    problems.push('codeHost.git.protectedRemotes: still contains placeholders; list the real remote names in config.local.json');
   }
   const terms = getPath(raw, ['forbiddenTerms']);
   if (Array.isArray(terms) && terms.some((t) => typeof t === 'string' && PLACEHOLDER.test(t))) {

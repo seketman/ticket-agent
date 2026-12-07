@@ -120,6 +120,7 @@ describe('startOrchestrator', () => {
     const events = deps.logger.lines.map((l) => l.event);
     expect(events).toEqual(expect.arrayContaining(['identity.verified', 'fields.verified', 'orchestrator.started']));
     expect(events).not.toContain('orchestrator.start-failed');
+    expect(deps.logger.lines.find((l) => l.event === 'orchestrator.mode')?.data).toEqual({ mode: 'sandbox', mailbox: 'graph', workflow: 'disabled' });
     expect(() => acquireLock(paths.lockFile)).toThrow(/already running/); // held while running
 
     await Promise.all([orchestrator.stop(), orchestrator.stop()]);
@@ -160,6 +161,58 @@ describe('startOrchestrator', () => {
     acquireLock(paths.lockFile)();
   });
 
+  it('refuses to start when "<agent.command> auth status" cannot run at all, and frees the lock', async () => {
+    const { config, baseDir, deps, paths } = setup((raw) => {
+      raw.mailbox = { adapter: 'local', subjectPrefix: '[TA]' };
+      raw.codeHost.clone = { url: 'https://host.example/r.git' };
+    });
+    const fields = Object.values(config.workItems.fields).map((referenceName) => ({ referenceName }));
+    deps.fetchFn = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('/_apis/connectionData')) return json({ authenticatedUser: { properties: { Account: { $value: config.owner.email } } } });
+      if (url.includes('/_apis/wit/fields')) return json({ value: fields });
+      return json({ workItems: [] });
+    }) as typeof fetch;
+    deps.run = (async (command: string) => {
+      if (command === 'claude') throw new Error('"claude" was not found on PATH');
+      return { code: 0, stdout: config.owner.githubAccount, stderr: '' };
+    }) as typeof deps.run;
+    await expect(startOrchestrator(config, baseDir, deps)).rejects.toThrow(/auth status" could not be run/);
+    expect(deps.logger.lines.some((l) => l.event === 'orchestrator.started')).toBe(false); // the poller never started
+    acquireLock(paths.lockFile)();
+  });
+
+  it('stops the poller it already started when startup fails after it, before closing the database', async () => {
+    vi.useFakeTimers({ now: new Date('2026-01-05T10:00:00Z'), toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      const { config, baseDir, deps, opened, paths } = setup(() => {});
+      const fields = Object.values(config.workItems.fields).map((referenceName) => ({ referenceName }));
+      let wiqlCalls = 0;
+      deps.fetchFn = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith('/_apis/connectionData')) return json({ authenticatedUser: { properties: { Account: { $value: config.owner.email } } } });
+        if (url.includes('/_apis/wit/fields')) return json({ value: fields });
+        wiqlCalls++;
+        return json({ workItems: [] });
+      }) as typeof fetch;
+      deps.run = async () => ({ code: 0, stdout: config.owner.githubAccount, stderr: '' });
+      // Something after poller.start() throws (here: the log line right after it).
+      const info = deps.logger.info;
+      deps.logger.info = (event: string, data?: Record<string, unknown>) => {
+        if (event === 'orchestrator.started') throw new Error('boom after start');
+        info(event, data);
+      };
+      await expect(startOrchestrator(config, baseDir, deps)).rejects.toThrow('boom after start');
+      expect(opened[0]!.closed).toBe(true);
+      const before = wiqlCalls;
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(wiqlCalls).toBe(before); // no poll after the failed start
+      acquireLock(paths.lockFile)();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('hands out again, at startup, events a crashed run had claimed', async () => {
     const { config, baseDir, deps, paths } = setup((raw) => (raw.workItems.auth.expiresAt = '2020-01-01'));
     const db = track(openDatabase(paths.stateDb));
@@ -171,6 +224,25 @@ describe('startOrchestrator', () => {
     expect(deps.logger.lines.find((l) => l.event === 'inbox.claims-released')).toMatchObject({ data: { count: 1 } });
     const again = new Inbox(track(openDatabase(paths.stateDb)));
     expect(again.claimNext()?.sourceId).toBe('5');
+  });
+});
+
+describe('agent command and git environment', () => {
+  it('on Windows requires the full path of an existing claude.exe', async () => {
+    const { assertAgentCommand } = await import('../src/orchestrator.js');
+    const exists = (p: string) => p === 'C:\\tools\\claude.exe';
+    expect(() => assertAgentCommand('claude', 'win32', exists)).toThrow(/full path of claude.exe/);
+    expect(() => assertAgentCommand('C:\\tools\\claude.cmd', 'win32', exists)).toThrow(/full path of claude.exe/);
+    expect(() => assertAgentCommand('C:\\other\\claude.exe', 'win32', exists)).toThrow(/does not exist/);
+    expect(() => assertAgentCommand('C:\\tools\\claude.exe', 'win32', exists)).not.toThrow();
+    // Elsewhere the bare name is looked up on PATH.
+    expect(() => assertAgentCommand('claude', 'linux', exists)).not.toThrow();
+    expect(() => assertAgentCommand('/opt/missing/claude', 'linux', exists)).toThrow(/does not exist/);
+  });
+
+  it('git never prompts, through the terminal or a credential manager', async () => {
+    const { gitEnvironment } = await import('../src/orchestrator.js');
+    expect(gitEnvironment({ PATH: '/bin' })).toEqual({ PATH: '/bin', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' });
   });
 });
 

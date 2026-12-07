@@ -131,6 +131,44 @@ describe('assignment poller loop', () => {
     await poller.stop();
   });
 
+  it('on HTTP 429 waits for Retry-After instead of the normal interval', async () => {
+    const throttled = () => Promise.reject(new AzureDevOpsHttpError('POST /wiql: HTTP 429', 429, 'rate-limited', 42));
+    const { poller, logger, calls } = scripted([throttled, async () => [workItem(1)]]);
+    poller.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls()).toBe(1);
+    expect(logger.lines.find((l) => l.event === 'poll.rate-limited')?.data).toMatchObject({ nextPollInSeconds: 42 });
+    await vi.advanceTimersByTimeAsync(41_000);
+    expect(calls()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(calls()).toBe(2);
+    await poller.stop();
+  });
+
+  it('caps a huge Retry-After at one hour', async () => {
+    const throttled = () => Promise.reject(new AzureDevOpsHttpError('POST /wiql: HTTP 429', 429, 'rate-limited', 7 * 86_400));
+    const { poller, logger, calls } = scripted([throttled, async () => []]);
+    poller.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(logger.lines.find((l) => l.event === 'poll.rate-limited')?.data).toMatchObject({ nextPollInSeconds: 3600 });
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(calls()).toBe(2);
+    await poller.stop();
+  });
+
+  it('on HTTP 429 without Retry-After waits the normal interval, and is not an auth failure', async () => {
+    const throttled = () => Promise.reject(new AzureDevOpsHttpError('POST /wiql: HTTP 429', 429, 'rate-limited'));
+    const { poller, calls } = scripted([throttled, async () => []]);
+    poller.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(299_000);
+    expect(calls()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(calls()).toBe(2);
+    expect(poller.snapshot().consecutiveAuthFailures).toBe(0);
+    await poller.stop();
+  });
+
   it('stop() during an in-flight poll waits for it and does not reschedule', async () => {
     const pending = deferred<WorkItemSummary[]>();
     const { poller, calls } = scripted([() => pending.promise, async () => []]);

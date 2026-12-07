@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 
 /**
@@ -73,6 +73,29 @@ const MIGRATIONS: string[] = [
     written_finish  TEXT
   );
   `,
+  // M1: inbox dead-letter state, sandbox write log, latest analysis per ticket.
+  `
+  ALTER TABLE inbox ADD COLUMN dead_at TEXT;        -- set when attempts reached the cap; never handed out again
+  ALTER TABLE inbox ADD COLUMN last_error TEXT;     -- message of the last failed attempt
+
+  ALTER TABLE tickets ADD COLUMN analysis TEXT;     -- JSON: the latest analyze result
+  ALTER TABLE tickets ADD COLUMN detail TEXT;       -- JSON: the work item as last read (title, description, ...)
+
+  ALTER TABLE approvals ADD COLUMN subject TEXT;    -- subject of the gate email; a reply must still carry its token
+
+  CREATE TABLE sandbox_writes (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id    TEXT NOT NULL,
+    operation    TEXT NOT NULL,                     -- setState | writeEstimate | writeRange | logCompletedWork | addComment
+    payload      TEXT NOT NULL,                     -- JSON: the values that would have been written
+    recorded_at  TEXT NOT NULL
+  );
+  `,
+  // M1: dead letters are always reported; RETRY re-enqueues the event that blocked a ticket.
+  `
+  ALTER TABLE inbox ADD COLUMN dead_handled_at TEXT;   -- set once a dead letter blocked its ticket and the owner was told
+  ALTER TABLE tickets ADD COLUMN failed_event TEXT;    -- JSON {kind, payload}: the event that blocked the ticket, re-enqueued on RETRY
+  `,
 ];
 
 export function openDatabase(file: string): DatabaseSync {
@@ -114,6 +137,32 @@ function migrate(db: DatabaseSync): void {
 
 /** Highest schema version this build knows. */
 export const SCHEMA_VERSION = MIGRATIONS.length;
+
+/**
+ * Opens the state database read-only, for views such as `status`: nothing is
+ * migrated or written. Refuses a missing database and one whose schema is not
+ * exactly this build's (older: start the agent once to migrate it; newer:
+ * upgrade this build).
+ */
+export function openDatabaseReadOnly(file: string): DatabaseSync {
+  if (!existsSync(file)) throw new Error(`No state database at "${file}" yet: the agent has not run.`);
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 5000;');
+    const { user_version: v } = db.prepare('PRAGMA user_version').get() as { user_version: number };
+    if (v !== SCHEMA_VERSION) {
+      throw new Error(
+        v < SCHEMA_VERSION
+          ? `The state database is at schema version ${v}, older than this build (${SCHEMA_VERSION}). Start the agent once to migrate it, then retry.`
+          : `The state database is at schema version ${v}, newer than this build supports (${SCHEMA_VERSION}). Upgrade ticket-agent.`,
+      );
+    }
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+  return db;
+}
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
   db.exec('BEGIN IMMEDIATE');

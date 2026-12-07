@@ -4,6 +4,7 @@ import type { Inbox } from '../storage/inbox.js';
 import { patExpiryStatus } from './patExpiry.js';
 import { isAuthFailure, type WorkItemReader } from './ports.js';
 import { isInsideRunWindow, type RunWindow } from './runWindow.js';
+import { DAY_MS, HOUR_MS } from './time.js';
 
 /** Every reason the loop can stop by itself. Also the allowlist for the heartbeat's published `reason`. */
 export const POLLER_HALT_REASONS = ['pat-expired'] as const;
@@ -42,9 +43,22 @@ export interface PollerSnapshot {
 }
 
 /** Longest wait between polls while the tracker keeps refusing the credential. */
-export const MAX_AUTH_BACKOFF_MS = 60 * 60 * 1000;
+export const MAX_AUTH_BACKOFF_MS = HOUR_MS;
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+/** Longest Retry-After honored; a larger value is capped, so a bad header can't park polling for days. */
+export const MAX_RETRY_AFTER_MS = HOUR_MS;
+
+
+/**
+ * For a rate-limit error (adapters mark it `kind: 'rate-limited'`), the
+ * seconds the service asked to wait, or null when it did not say. Undefined
+ * for any other error.
+ */
+function rateLimitRetryAfter(err: unknown): number | null | undefined {
+  if (typeof err !== 'object' || err === null || (err as { kind?: unknown }).kind !== 'rate-limited') return undefined;
+  const seconds = (err as { retryAfterSeconds?: unknown }).retryAfterSeconds;
+  return typeof seconds === 'number' && Number.isFinite(seconds) ? seconds : null;
+}
 
 /**
  * Read-only work-item poller. Every `intervalSeconds` (start to start, never
@@ -181,6 +195,13 @@ export class AssignmentPoller {
       }
       return intervalMs;
     } catch (err) {
+      const retryAfterSeconds = rateLimitRetryAfter(err);
+      if (retryAfterSeconds !== undefined) {
+        // Throttled: wait what the service asked for (at least a second), not the normal interval.
+        const delayMs = retryAfterSeconds === null ? intervalMs : Math.min(Math.max(1, retryAfterSeconds) * 1000, MAX_RETRY_AFTER_MS);
+        logger.warn('poll.rate-limited', { ...errorFields(err), nextPollInSeconds: Math.round(delayMs / 1000) });
+        return delayMs;
+      }
       if (!isAuthFailure(err)) {
         logger.error('poll.failed', errorFields(err));
         return intervalMs;

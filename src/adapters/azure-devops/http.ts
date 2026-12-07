@@ -49,15 +49,23 @@ export class AzureDevOpsHttp {
     this.authHeader = 'Basic ' + Buffer.from(`:${pat}`, 'utf8').toString('base64');
   }
 
-  /** `pathAndQuery` is relative to the organization URL, e.g. "/_apis/connectionData". */
-  async request<T>(method: 'GET' | 'POST', pathAndQuery: string, body?: unknown): Promise<T> {
+  /**
+   * `pathAndQuery` is relative to the organization URL, e.g. "/_apis/connectionData".
+   * `bodyType` defaults to JSON; work-item updates send "application/json-patch+json".
+   */
+  async request<T>(
+    method: 'GET' | 'POST' | 'PATCH',
+    pathAndQuery: string,
+    body?: unknown,
+    bodyType = 'application/json',
+  ): Promise<T> {
     const url = this.orgUrl + pathAndQuery;
     const res = await this.fetchFn(url, {
       method,
       headers: {
         Authorization: this.authHeader,
         Accept: 'application/json',
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(body !== undefined ? { 'Content-Type': bodyType } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
       redirect: 'manual',

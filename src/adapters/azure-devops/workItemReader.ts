@@ -115,26 +115,28 @@ export class AzureDevOpsWorkItemReader implements WorkItemReader {
       for (const wi of batch.value ?? []) {
         // errorPolicy 'omit' returns null in place of items that can't be read (deleted, no access).
         if (!wi?.fields) continue;
-        const s = this.toSummary(wi.id, wi.fields);
+        const s = toSummary(this.cfg.organizationUrl, this.cfg.project, wi.id, wi.fields);
         if (s.assignedTo !== null && same(s.assignedTo, this.ownerEmail)) summaries.push(s);
       }
     }
     return summaries.sort((a, b) => a.id - b.id);
   }
 
-  private toSummary(id: number, f: Record<string, unknown>): WorkItemSummary {
-    const assigned = f['System.AssignedTo'] as IdentityRef | string | undefined;
-    const assignedTo = typeof assigned === 'string' ? extractEmail(assigned) : (assigned?.uniqueName ?? null);
-    return {
-      id,
-      title: String(f['System.Title'] ?? ''),
-      state: String(f['System.State'] ?? ''),
-      type: String(f['System.WorkItemType'] ?? ''),
-      assignedTo,
-      changedDate: String(f['System.ChangedDate'] ?? ''),
-      url: `${this.cfg.organizationUrl.replace(/\/+$/, '')}${this.projectPath}/_workitems/edit/${id}`,
-    };
-  }
+}
+
+/** A work item's summary from its fields, as the REST API returns them. */
+export function toSummary(organizationUrl: string, project: string, id: number, f: Record<string, unknown>): WorkItemSummary {
+  const assigned = f['System.AssignedTo'] as IdentityRef | string | undefined;
+  const assignedTo = typeof assigned === 'string' ? extractEmail(assigned) : (assigned?.uniqueName ?? null);
+  return {
+    id,
+    title: String(f['System.Title'] ?? ''),
+    state: String(f['System.State'] ?? ''),
+    type: String(f['System.WorkItemType'] ?? ''),
+    assignedTo,
+    changedDate: String(f['System.ChangedDate'] ?? ''),
+    url: `${organizationUrl.replace(/\/+$/, '')}/${encodeURIComponent(project)}/_workitems/edit/${id}`,
+  };
 }
 
 /** Older responses return "Display Name <user@domain>" instead of an identity object. */
