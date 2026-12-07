@@ -27,15 +27,35 @@ Fill in `config.local.json`: every `<placeholder>` in `owner`, `workItems`, `cod
 
 Store the PAT:
 
-- **Windows (runner):** keep `"secretRef": "dpapi:azdo"` and run `node dist/main.js secret set azdo`. The value is encrypted with DPAPI for your Windows user under `data/<owner-hash>/secrets/`.
+- **Windows (runner):** keep `"secretRef": "dpapi:azdo"` and store it from PowerShell (see [Entering a secret on Windows](#entering-a-secret-on-windows)). The value is encrypted with DPAPI for your Windows user under `data/<owner-hash>/secrets/`.
 - **macOS (development):** set `"secretRef": "env:AZDO_PAT"` and `export AZDO_PAT=...`.
 
 Optional heartbeat, so you can check from another machine that the runner is alive: set `heartbeat.enabled` to `true`, `heartbeat.repo` to the private status repo and `heartbeat.auth.expiresAt` to the token's expiry date, then store the token:
 
-- **Windows (runner):** keep `"secretRef": "dpapi:heartbeat"` and run `node dist/main.js secret set heartbeat`.
+- **Windows (runner):** keep `"secretRef": "dpapi:heartbeat"` and store it the same way, with `secret set heartbeat`.
 - **macOS (development):** set `"secretRef": "env:HEARTBEAT_TOKEN"` and `export HEARTBEAT_TOKEN=...`.
 
 `check` then confirms the token can read the repo and that the repo is private, without writing anything. The running orchestrator checks privacy again before its first publish and never writes to a public repo.
+
+### Entering a secret on Windows
+
+Use PowerShell's own hidden prompt and pipe the value in. Paste the token at the `Value:` prompt (right-click or Ctrl+V):
+
+```powershell
+$s = Read-Host 'Value' -AsSecureString; [Net.NetworkCredential]::new('', $s).Password | node dist\main.js secret set azdo; Remove-Variable s
+```
+
+Avoid two traps: the hidden prompt of a bare `secret set` can read Ctrl+V as a key instead of pasting, and `Get-Clipboard | ...` stores whatever is in the clipboard, which is often the command you just copied. `secret set` refuses values with spaces, line breaks or control characters, or shorter than 20 characters, and reads the value back before it reports success.
+
+### Endpoint protection that inspects HTTPS
+
+If `check` fails with `fetch failed` and the cause is `SELF_SIGNED_CERT_IN_CHAIN`, an endpoint protection product is re-signing HTTPS traffic with its own root certificate. Windows trusts that root, Node's bundled list does not. Make Node use the Windows certificate store for your user, then open a new PowerShell window:
+
+```powershell
+setx NODE_USE_SYSTEM_CA 1
+```
+
+It needs Node 22.15 or later (older versions ignore it). This adds no exception: Node trusts exactly what Windows already trusts. `setx` only reaches processes started later: sign out and back in (or reboot) before registering or starting the scheduled task, so the task gets it too. Such a product also sees every request in clear, tokens included, the same as it does for the browser.
 
 ## Run
 

@@ -21,6 +21,23 @@ export class SecretNotFoundError extends Error {
 
 export const SECRET_NAME = /^[A-Za-z0-9_-]+$/;
 
+/** Shortest value accepted as a token; real PATs are far longer. */
+export const MIN_SECRET_LENGTH = 20;
+
+/**
+ * Why a value can't be a token, or null if it looks like one. Tokens are a
+ * single run of printable characters, so whitespace or a control character
+ * means something else was entered: a paste shortcut read as a key, or a
+ * command copied over the token in the clipboard. Never quotes the value.
+ */
+export function secretValueProblem(value: string): string | null {
+  if (/[\s\u0000-\u001f\u007f]/.test(value)) {
+    return 'the value contains spaces, line breaks or control characters (a paste shortcut may have been read as a key, or the clipboard held something else)';
+  }
+  if (value.length < MIN_SECRET_LENGTH) return `the value is only ${value.length} characters long; a token is at least ${MIN_SECRET_LENGTH}`;
+  return null;
+}
+
 /** Routes each ref to its backend by scheme. */
 export class CompositeSecretStore implements SecretStore {
   constructor(

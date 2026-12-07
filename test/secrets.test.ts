@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createJsonlLogger } from '../src/logging/logger.js';
 import { type DpapiBindings, DpapiSecretBackend } from '../src/secrets/dpapi.js';
-import { CompositeSecretStore, SecretNotFoundError } from '../src/secrets/secretStore.js';
+import { CompositeSecretStore, SecretNotFoundError, secretValueProblem } from '../src/secrets/secretStore.js';
 
 const MAGIC = Buffer.from('FAKEDPAPI');
 
@@ -111,5 +111,25 @@ describe('logger', () => {
     expect(lines).toHaveLength(1);
     const parsed = JSON.parse(lines[0]!);
     expect(parsed).toMatchObject({ level: 'info', event: 'test.event', detail: 'token [redacted] leaked?' });
+  });
+});
+
+describe('secretValueProblem', () => {
+  it.each([
+    ['a token-shaped value', 'A'.repeat(84), false],
+    ['a GitHub fine-grained token shape', 'github_pat_' + 'x'.repeat(82), false],
+    ['a Ctrl+V read as a key', '\u0016', true],
+    ['a command copied over the token', 'Get-Clipboard | node dist\\main.js secret set azdo', true],
+    ['several lines', 'line-one-is-long-enough\nline-two', true],
+    ['a tab', 'abcdefghij\tabcdefghij', true],
+    ['a too-short value', 'abc123', true],
+    ['19 characters', 'x'.repeat(19), true],
+    ['exactly 20 characters', 'x'.repeat(20), false],
+    ['a DEL character', 'x'.repeat(20) + '\u007f', true],
+    ['a non-breaking space', 'x'.repeat(20) + ' ', true],
+  ])('%s -> rejected = %s', (_label, value, rejected) => {
+    const problem = secretValueProblem(value as string);
+    expect(problem !== null).toBe(rejected);
+    if (problem) expect(problem).not.toContain(value as string);
   });
 });

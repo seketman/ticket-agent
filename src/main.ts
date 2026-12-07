@@ -12,7 +12,7 @@ import { heartbeatTarget } from './core/heartbeat.js';
 import { patExpiryStatus } from './core/patExpiry.js';
 import { type Adapters, buildAdapters, createSecretStore, EXIT_HALTED, preflight, runUntilStopped, startOrchestrator } from './orchestrator.js';
 import { DpapiSecretBackend } from './secrets/dpapi.js';
-import { SECRET_NAME } from './secrets/secretStore.js';
+import { SECRET_NAME, secretValueProblem } from './secrets/secretStore.js';
 
 /** The package root, from dist/main.js or src/main.ts alike. */
 const PACKAGE_DIR = path.resolve(import.meta.dirname, '..');
@@ -119,6 +119,15 @@ async function setSecret(configPath: string, name: string): Promise<number> {
   const paths = dataPaths(baseDir, config.owner.email);
   const value = (await readSecretValue(`Value for "${name}": `)).trim();
   if (!value) throw new Error('No value entered.');
+  const problem = secretValueProblem(value);
+  if (problem) {
+    process.stderr.write(
+      `Nothing was stored: ${problem}.\n` +
+        `Enter it through PowerShell instead:\n` +
+        `  $s = Read-Host 'Value' -AsSecureString; [Net.NetworkCredential]::new('', $s).Password | node dist\\main.js secret set ${name}; Remove-Variable s\n`,
+    );
+    return 1;
+  }
   const backend = new DpapiSecretBackend(paths.secrets);
   await backend.set(name, value);
   // Read it back through the same backend so a broken store can never look like success.

@@ -448,6 +448,7 @@ Set `--max-age` to about twice `heartbeat.intervalSeconds`. Outside the run wind
 | 13 | Re-verify the `gh` identity (`gh api user` = `owner.githubAccount`) immediately before every code-host write (push, PR, merge), not only at startup: the active account can change while the orchestrator runs. | M2 |
 | 14 | Inbox hardening: cap `attempts` per event so a poison event goes to a dead-letter state instead of replaying forever, and make `complete()` check that the caller still holds the lease (claimed_at / lease owner) so an expired claim can't complete an event re-claimed by another worker. | M1 |
 | 15 | Poller: on HTTP 429 wait for `Retry-After` (already parsed into `AzureDevOpsHttpError.retryAfterSeconds`) instead of the normal interval. | M1 |
+| 16 | The poller enforces `schedule.runWindow` but not `schedule.holidays`. Harmless in M0 (it only reads), but before any phase can act on a ticket, a holiday must count as outside the run window. | M1 |
 
 ## Milestones
 
