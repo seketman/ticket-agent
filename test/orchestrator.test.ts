@@ -6,6 +6,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseConfig } from '../src/config/load.js';
 import { acquireLock } from '../src/core/lock.js';
+import { localDayAndTime } from '../src/core/runWindow.js';
 import { dataPaths } from '../src/core/ownerHash.js';
 import { childEnv, scrubbedRunner, type ProcessOptions } from '../src/core/process.js';
 import { redactText } from '../src/logging/redact.js';
@@ -214,16 +215,19 @@ describe('heartbeat wiring', () => {
   /** Records every PUT payload; the repo GET reports its visibility, file GETs answer 404 (no file yet). */
   function recordingGitHub({ isPrivate = true } = {}) {
     const states: string[] = [];
+    const statuses: any[] = [];
     const handler = async (url: string, init?: RequestInit) => {
       if (url === `${GITHUB}repos/example-org/status-repo`) return json({ private: isPrivate });
       if (init?.method === 'PUT') {
         const body = JSON.parse(String(init.body));
-        states.push(JSON.parse(Buffer.from(body.content, 'base64').toString('utf8')).state);
+        const status = JSON.parse(Buffer.from(body.content, 'base64').toString('utf8'));
+        statuses.push(status);
+        states.push(status.state);
         return json({ content: {} });
       }
       return json({ message: 'Not Found' }, 404);
     };
-    return { states, handler };
+    return { states, statuses, handler };
   }
 
   it('scrubs the heartbeat secret from children and registers the token with both redactors', async () => {
@@ -275,6 +279,28 @@ describe('heartbeat wiring', () => {
     expect(() => acquireLock(paths.lockFile)).toThrow(/already running/); // still running
     await orchestrator.stop();
     acquireLock(paths.lockFile)();
+  });
+
+  it.each([
+    ['is outside the run window on a configured holiday', true, false],
+    ['is inside the run window on the same working day without it', false, true],
+  ])('the running orchestrator %s', async (_label, holiday, inside) => {
+    // Monday 2026-01-05 12:00 UTC is inside a weekday 08:00-19:00 window in any zone from UTC-4 to UTC+4.
+    const now = new Date('2026-01-05T12:00:00Z');
+    vi.useFakeTimers({ now, toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      const gh = recordingGitHub();
+      const ctx = setupWithHeartbeat(gh.handler);
+      const { date } = localDayAndTime(now, ctx.config.timezone);
+      const config = { ...ctx.config, schedule: { ...ctx.config.schedule, holidays: holiday ? [date] : [] } };
+      const orchestrator = await startOrchestrator(config, ctx.baseDir, ctx.deps);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(gh.statuses[0]).toMatchObject({ state: 'running', poller: { insideRunWindow: inside } });
+      await orchestrator.stop();
+      acquireLock(ctx.paths.lockFile)();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('publishes halted with the reason when the PAT expires while running, and stop() keeps it', async () => {

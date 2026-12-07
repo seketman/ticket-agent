@@ -8,7 +8,7 @@ import { silentLogger, workItem } from './helpers/fixtures.js';
 
 const runWindow = { days: ['mon', 'tue', 'wed', 'thu', 'fri'] as const, start: '08:00', end: '19:00' };
 
-function setup(now: Date, items = [workItem(1), workItem(2)]) {
+function setup(now: Date, items = [workItem(1), workItem(2)], holidays: string[] = []) {
   let queries = 0;
   const inbox = new Inbox(openDatabase(':memory:'));
   const poller = new AssignmentPoller({
@@ -21,7 +21,7 @@ function setup(now: Date, items = [workItem(1), workItem(2)]) {
     inbox,
     logger: silentLogger(),
     timezone: 'UTC',
-    runWindow: { ...runWindow, days: [...runWindow.days] },
+    runWindow: { ...runWindow, days: [...runWindow.days], holidays },
     intervalSeconds: 300,
     now: () => now,
   });
@@ -41,6 +41,14 @@ describe('assignment poller', () => {
     expect(await poller.pollOnce()).toEqual({ skipped: true, found: 0, added: [] });
     expect(queries()).toBe(0);
     expect(inbox.list()).toHaveLength(0);
+  });
+
+  it('does not query the tracker on a holiday, even inside the hours', async () => {
+    const { poller, inbox, queries } = setup(new Date('2026-01-05T10:00:00Z'), undefined, ['2026-01-05']);
+    expect(await poller.pollOnce()).toEqual({ skipped: true, found: 0, added: [] });
+    expect(queries()).toBe(0);
+    expect(inbox.list()).toHaveLength(0);
+    expect(poller.snapshot().insideRunWindow).toBe(false);
   });
 });
 

@@ -81,7 +81,7 @@ The agent only touches ticket branches and merges PRs into the base branch. It n
 | State store | SQLite (`node:sqlite`) at `data/<owner-hash>/state.db`. Tables: `inbox`, `tickets`, `runs`, `approvals`, `time_slots`. |
 | Configuration | `config.example.json` (committed, placeholders only) and `config.local.json` (git-ignored, real values). Validated at startup against a schema. See [Configuration and adapters](#configuration-and-adapters). |
 | Time-slot planner | Deterministic module over the `time_slots` table. |
-| Scheduling | Task Scheduler starts the orchestrator at logon. The orchestrator enforces `schedule.runWindow` itself. |
+| Scheduling | Task Scheduler starts the orchestrator at logon. The orchestrator enforces `schedule.runWindow` itself, and a date in `schedule.holidays` (local date in `timezone`) counts as outside the window all day: nothing is polled or started. |
 | Deployment | `git pull` from the private repo and restart. No inbound ports. |
 | Monitoring | Outbound email (startup, gates, errors, digest at `schedule.digestAt`) plus JSONL logs per ticket. Read them over RDP when needed. Liveness: the outbound [heartbeat](#heartbeat) status file. |
 
@@ -448,7 +448,6 @@ Set `--max-age` to about twice `heartbeat.intervalSeconds`. Outside the run wind
 | 13 | Re-verify the `gh` identity (`gh api user` = `owner.githubAccount`) immediately before every code-host write (push, PR, merge), not only at startup: the active account can change while the orchestrator runs. | M2 |
 | 14 | Inbox hardening: cap `attempts` per event so a poison event goes to a dead-letter state instead of replaying forever, and make `complete()` check that the caller still holds the lease (claimed_at / lease owner) so an expired claim can't complete an event re-claimed by another worker. | M1 |
 | 15 | Poller: on HTTP 429 wait for `Retry-After` (already parsed into `AzureDevOpsHttpError.retryAfterSeconds`) instead of the normal interval. | M1 |
-| 16 | The poller enforces `schedule.runWindow` but not `schedule.holidays`. Harmless in M0 (it only reads), but before any phase can act on a ticket, a holiday must count as outside the run window. | M1 |
 
 ## Milestones
 

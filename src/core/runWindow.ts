@@ -6,6 +6,8 @@ export interface RunWindow {
   start: string;
   /** "HH:mm", exclusive. */
   end: string;
+  /** Local dates "yyyy-MM-dd" that count as outside the window all day. */
+  holidays?: readonly string[];
 }
 
 const WEEKDAY: Record<string, Day> = {
@@ -18,11 +20,14 @@ const WEEKDAY: Record<string, Day> = {
   Sat: 'sat',
 };
 
-/** Day of week and wall-clock "HH:mm" of `instant` in `timeZone`. */
-export function localDayAndTime(instant: Date, timeZone: string): { day: Day; time: string } {
+/** Day of week, local date "yyyy-MM-dd" and wall-clock "HH:mm" of `instant` in `timeZone`. */
+export function localDayAndTime(instant: Date, timeZone: string): { day: Day; date: string; time: string } {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone,
     weekday: 'short',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
     hourCycle: 'h23',
@@ -30,11 +35,15 @@ export function localDayAndTime(instant: Date, timeZone: string): { day: Day; ti
   const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
   const day = WEEKDAY[get('weekday')];
   if (!day) throw new Error(`Unexpected weekday from Intl: ${get('weekday')}`);
-  return { day, time: `${get('hour')}:${get('minute')}` };
+  return { day, date: `${get('year')}-${get('month')}-${get('day')}`, time: `${get('hour')}:${get('minute')}` };
 }
 
-/** True when `instant` falls on a run day, at or after `start` and before `end`, in `timeZone`. */
+/**
+ * True when `instant` falls on a run day that is not a holiday, at or after
+ * `start` and before `end`, all in `timeZone`.
+ */
 export function isInsideRunWindow(window: RunWindow, instant: Date, timeZone: string): boolean {
-  const { day, time } = localDayAndTime(instant, timeZone);
+  const { day, date, time } = localDayAndTime(instant, timeZone);
+  if (window.holidays?.includes(date)) return false;
   return window.days.includes(day) && time >= window.start && time < window.end;
 }

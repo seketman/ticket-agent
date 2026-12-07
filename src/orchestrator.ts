@@ -231,7 +231,8 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
       inbox,
       logger,
       timezone: config.timezone,
-      runWindow: config.schedule.runWindow,
+      // A holiday counts as outside the run window: nothing is polled or started that day.
+      runWindow: { ...config.schedule.runWindow, holidays: config.schedule.holidays },
       intervalSeconds: config.polling.intervalSeconds,
       patExpiry: { expiresAt: config.workItems.auth.expiresAt, warnDays: config.auth.expiryWarnDays },
     });

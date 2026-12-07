@@ -21,7 +21,7 @@ describe('run window', () => {
   it('evaluates days and times in the configured time zone', () => {
     // Friday 23:30 UTC is already Saturday 08:30 in Tokyo (UTC+9): outside a weekday window there.
     const instant = new Date('2026-01-09T23:30:00Z');
-    expect(localDayAndTime(instant, 'Asia/Tokyo')).toEqual({ day: 'sat', time: '08:30' });
+    expect(localDayAndTime(instant, 'Asia/Tokyo')).toEqual({ day: 'sat', date: '2026-01-10', time: '08:30' });
     expect(isInsideRunWindow(window, instant, 'Asia/Tokyo')).toBe(false);
     // Monday 11:00 UTC is 08:00 in a UTC-3 zone: the first minute of the window.
     expect(isInsideRunWindow(window, new Date('2026-01-05T11:00:00Z'), 'America/Sao_Paulo')).toBe(true);
@@ -56,7 +56,7 @@ describe('run window', () => {
       ['2026-11-02T12:59:00Z', 'America/New_York', 'mon', '07:59', false],
       ['2026-11-02T13:00:00Z', 'America/New_York', 'mon', '08:00', true],
     ] as const)('%s in %s is %s %s, inside = %s', (iso, tz, day, time, inside) => {
-      expect(localDayAndTime(new Date(iso), tz)).toEqual({ day, time });
+      expect(localDayAndTime(new Date(iso), tz)).toMatchObject({ day, time });
       expect(isInsideRunWindow(daily, new Date(iso), tz)).toBe(inside);
     });
   });
@@ -65,10 +65,10 @@ describe('run window', () => {
     const allDay = { days: ['mon'] as Day[], start: '00:00', end: '23:59' };
 
     it('reports midnight as 00:00 of the new day, never 24:00', () => {
-      expect(localDayAndTime(new Date('2026-01-05T00:00:00Z'), 'UTC')).toEqual({ day: 'mon', time: '00:00' });
-      expect(localDayAndTime(new Date('2026-01-04T23:59:00Z'), 'UTC')).toEqual({ day: 'sun', time: '23:59' });
+      expect(localDayAndTime(new Date('2026-01-05T00:00:00Z'), 'UTC')).toEqual({ day: 'mon', date: '2026-01-05', time: '00:00' });
+      expect(localDayAndTime(new Date('2026-01-04T23:59:00Z'), 'UTC')).toEqual({ day: 'sun', date: '2026-01-04', time: '23:59' });
       // Midnight in Madrid (UTC+1 in January) is still the previous day in UTC.
-      expect(localDayAndTime(new Date('2026-01-04T23:00:00Z'), 'Europe/Madrid')).toEqual({ day: 'mon', time: '00:00' });
+      expect(localDayAndTime(new Date('2026-01-04T23:00:00Z'), 'Europe/Madrid')).toEqual({ day: 'mon', date: '2026-01-05', time: '00:00' });
     });
 
     it('treats 00:00 as inside a window starting at midnight and the end minute as outside', () => {
@@ -77,5 +77,30 @@ describe('run window', () => {
       expect(isInsideRunWindow(allDay, new Date('2026-01-05T23:59:00Z'), 'UTC')).toBe(false);
       expect(isInsideRunWindow(allDay, new Date('2026-01-04T23:59:00Z'), 'UTC')).toBe(false); // Sunday
     });
+  });
+});
+
+describe('holidays', () => {
+  // 2026-12-07 and 2026-12-08 are a Monday and a Tuesday.
+  const withHolidays = { ...window, holidays: ['2026-12-07', '2026-12-08'] };
+  const tz = 'America/Argentina/Buenos_Aires'; // UTC-3, no DST
+
+  it('treats a holiday as outside the window all day, even inside the hours', () => {
+    expect(isInsideRunWindow(withHolidays, new Date('2026-12-07T13:00:00Z'), tz)).toBe(false); // Mon 10:00 local
+    expect(isInsideRunWindow(withHolidays, new Date('2026-12-08T20:00:00Z'), tz)).toBe(false); // Tue 17:00 local
+    expect(isInsideRunWindow(window, new Date('2026-12-07T13:00:00Z'), tz)).toBe(true); // same instant, no holidays
+  });
+
+  it('resumes on the first working day after the holidays', () => {
+    expect(isInsideRunWindow(withHolidays, new Date('2026-12-09T11:00:00Z'), tz)).toBe(true); // Wed 08:00 local
+  });
+
+  it('matches the holiday on the local date, not the UTC date', () => {
+    // Tue 2026-12-08 22:30 local is already Wed 2026-12-09 01:30 UTC: still the holiday locally.
+    const instant = new Date('2026-12-09T01:30:00Z');
+    expect(localDayAndTime(instant, tz)).toEqual({ day: 'tue', date: '2026-12-08', time: '22:30' });
+    const lateWindow = { ...withHolidays, start: '08:00', end: '23:00' };
+    expect(isInsideRunWindow(lateWindow, instant, tz)).toBe(false);
+    expect(isInsideRunWindow({ ...lateWindow, holidays: [] }, instant, tz)).toBe(true);
   });
 });
