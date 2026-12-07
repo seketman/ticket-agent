@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Rejects a push whose new commits (identities, messages, changed paths, file contents) or
+# ref names contain any forbiddenTerms from config.local.json. Catches what the
+# commit hooks could not: commits made with --no-verify, elsewhere, or with
+# "#" message lines kept by --cleanup=verbatim.
+set -euo pipefail
+repo_root="$(git rev-parse --show-toplevel)"
+if ! command -v node >/dev/null 2>&1; then
+  echo "forbidden-terms: push rejected, node was not found on PATH." >&2
+  exit 1
+fi
+exec node "$repo_root/scripts/forbidden-terms.mjs" --pre-push "$@"

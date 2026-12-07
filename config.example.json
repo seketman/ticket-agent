@@ -1,0 +1,76 @@
+{
+  "profile": "example",
+  "forbiddenTerms": ["<client-name>", "<product-name>", "<employer-name>"],
+  "forbiddenTermsBinaryAllow": [],
+  "timezone": "<iana-timezone>",
+  "owner": {
+    "email": "<owner@domain>",
+    "githubAccount": "<gh-login>"
+  },
+  "language": {
+    "work": "<lang>",
+    "owner": "<lang>",
+    "dateFormat": "yyyy-MM-dd HH:mm"
+  },
+  "workItems": {
+    "adapter": "azure-devops",
+    "organizationUrl": "https://dev.azure.com/<org>",
+    "project": "<project>",
+    "query": "assigned-and-new",
+    "states": { "new": "New", "active": "Active", "resolved": "Resolved" },
+    "fields": {
+      "originalEstimate": "Microsoft.VSTS.Scheduling.OriginalEstimate",
+      "remainingWork": "Microsoft.VSTS.Scheduling.RemainingWork",
+      "completedWork": "Microsoft.VSTS.Scheduling.CompletedWork",
+      "startDate": "Microsoft.VSTS.Scheduling.StartDate",
+      "finishDate": "Microsoft.VSTS.Scheduling.FinishDate"
+    },
+    "auth": { "method": "pat", "secretRef": "dpapi:azdo", "expiresAt": "<yyyy-MM-dd>" }
+  },
+  "codeHost": {
+    "adapter": "github",
+    "repo": "<org>/<repo>",
+    "git": { "baseBranch": "develop", "protectedBranches": ["develop", "qa", "main"], "branchPattern": "feature/{id}-{slug}" }
+  },
+  "mailbox": {
+    "adapter": "graph",
+    "tenantId": "<tenant>",
+    "appId": "<app-registration-id>",
+    "subjectPrefix": "[Ticket Agent]",
+    "auth": { "secretRef": "dpapi:graph" }
+  },
+  "design": { "adapter": "figma-mcp" },
+  "app": {
+    "workdir": "<path>",
+    "start": [
+      { "name": "<backend>", "cmd": "<start command>", "healthUrl": "https://localhost:<port>/<health>" },
+      { "name": "<frontend>", "cmd": "<start command>", "healthUrl": "https://localhost:<port>" }
+    ],
+    "smoke": { "baseUrl": "https://localhost:<port>", "chromeProfile": "<profile-dir>" }
+  },
+  "stack": {
+    "summary": "<backend> + <frontend>",
+    "testCommands": ["<test command>"]
+  },
+  "polling": { "intervalSeconds": 300 },
+  "schedule": {
+    "runWindow": { "days": ["mon", "tue", "wed", "thu", "fri"], "start": "08:00", "end": "19:00" },
+    "noNewPhaseAfter": "18:30",
+    "startupEmail": true,
+    "startupGraceMinutes": 15,
+    "authCheckAt": "08:05",
+    "digestAt": "18:55",
+    "workDays": ["mon", "tue", "wed", "thu", "fri"],
+    "workBlocks": [{ "start": "09:00", "end": "13:00" }, { "start": "14:00", "end": "18:00" }],
+    "holidays": [],
+    "slotGranularityMinutes": 30
+  },
+  "auth": { "expiryWarnDays": 3 },
+  "workflow": {
+    "maxReviewRounds": 5,
+    "maxFixCycles": 3,
+    "maxOwnerChanges": 5,
+    "worktreeRetentionDays": 7,
+    "maxTurns": { "analyze": 40, "implement": 120, "review": 40, "smoke": 60, "pr": 20 }
+  }
+}

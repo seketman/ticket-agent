@@ -2,7 +2,7 @@
 
 An always-on agent that works the Azure DevOps tickets assigned to one developer (the **owner**). It covers the whole routine: analyze, estimate, implement, review, smoke test, PR, merge, resolve and log hours. The owner approves at two gates by email. The agent runs on a Windows 11 laptop during a configured run window (e.g. weekdays 08:00–19:00).
 
-> **Status:** draft v0.2. The checks under [Verified on the runner laptop](#verified-on-the-runner-laptop) were done by hand. Everything listed under [Open items](#open-items) is still unverified.
+> **Status:** draft v0.3. The checks under [Verified on the runner laptop](#verified-on-the-runner-laptop) were done by hand. Everything listed under [Open items](#open-items) is still unverified.
 >
 > **Language:** the agent's code, docs, comments, logs and prompts are in English. Input and output languages are configurable (see [Languages](#languages)).
 >
@@ -34,7 +34,7 @@ An always-on agent that works the Azure DevOps tickets assigned to one developer
 |---|---|
 | **The model proposes; deterministic code acts** | The orchestrator drives every state transition. It performs the merge, the state changes and the hour logging, and only after an approval it has verified. The model never holds merge or write permissions on DevOps. |
 | **Runs, not a long-lived chat** | Each phase is one `claude -p` run that exits. Waiting costs nothing, and the next phase resumes with `--resume <session_id>`. |
-| **Durable inbox for events** | Every trigger becomes a row in the inbox table. Events can't be lost or processed twice, and the agent picks up again after a crash or reboot. |
+| **Durable inbox for events** | Every trigger becomes a row in the inbox table, deduped by source id, so no event is lost. Delivery is at-least-once: a worker leases an event and marks it complete once its effects are durable; an event left incomplete by a crash is handed out again (lease expiry, or at startup under the owner lock). Handlers are idempotent, keyed by the event's source id, so a replay never does the work twice. |
 | **Least privilege** | Native Windows has no sandbox. Explicit tool allowlists, hooks and a dedicated Chrome profile set the limits. |
 | **Start quiet** | The agent emails only for: gates, blocks and errors, reassignments, pinned-range overlaps, auth expiry warnings, the daily startup email and the daily digest. |
 | **Client-agnostic code** | Client-specific values live in git-ignored config, never in code, docs, commits or committed prompts. |
@@ -115,7 +115,8 @@ Model-facing tools (MCP servers) are also generated from config: the orchestrato
 ```jsonc
 {
   "profile": "example",
-  "forbiddenTerms": ["<client-name>", "<product-name>", "<employer-name>"],   // pre-commit hook rejects these; real values only in config.local.json
+  "forbiddenTerms": ["<client-name>", "<product-name>", "<employer-name>"],   // commit and push hooks reject these; real values only in config.local.json
+  "forbiddenTermsBinaryAllow": [],                                             // globs of binary files the hooks may skip (paths still checked)
   "timezone": "<iana-timezone>",                    // e.g. "UTC"; all ranges and slot= values are in this zone
   "owner": {
     "email": "<owner@domain>",                      // must match the DevOps and Graph identities
@@ -130,7 +131,7 @@ Model-facing tools (MCP servers) are also generated from config: the orchestrato
     "adapter": "azure-devops",
     "organizationUrl": "https://dev.azure.com/<org>",
     "project": "<project>",
-    "query": "assigned-and-new",                    // code always adds [System.AssignedTo] = owner.email
+    "query": "assigned-and-new",                    // a named query, never raw WIQL; code always adds [System.AssignedTo] = owner.email
     "states": { "new": "New", "active": "Active", "resolved": "Resolved" },
     "fields": {                                     // reference names; verified at startup against the process fields API
       "originalEstimate": "Microsoft.VSTS.Scheduling.OriginalEstimate",
@@ -139,7 +140,7 @@ Model-facing tools (MCP servers) are also generated from config: the orchestrato
       "startDate": "Microsoft.VSTS.Scheduling.StartDate",
       "finishDate": "Microsoft.VSTS.Scheduling.FinishDate"
     },
-    "auth": { "method": "pat", "secretRef": "dpapi:azdo" }   // provisional, see open item 2
+    "auth": { "method": "pat", "secretRef": "dpapi:azdo", "expiresAt": "<yyyy-MM-dd>" }   // see DevOps authentication; expiresAt set by hand
   },
   "codeHost": {
     "adapter": "github",
@@ -182,7 +183,23 @@ Model-facing tools (MCP servers) are also generated from config: the orchestrato
 }
 ```
 
-Secrets are never in config, only `secretRef` pointers resolved through Windows DPAPI.
+Secrets are never in config, only `secretRef` pointers. On the runner they are `dpapi:<name>`, resolved through Windows DPAPI and stored with `ticket-agent secret set <name>` under `data/<owner-hash>/secrets/`. For development on macOS, `env:<VAR>` reads an environment variable instead.
+
+Startup validation fails fast and lists every problem: schema errors, values in the fields M0 uses that are still `<placeholders>`, and `workItems.fields` reference names that don't exist in the project (checked against the DevOps fields API; a missing name stops startup, because later milestones write to those fields).
+
+### DevOps authentication
+
+The orchestrator authenticates to Azure DevOps with a **personal access token (PAT)**.
+
+| Aspect | Decision |
+|---|---|
+| Transport | HTTP Basic auth: empty user name, PAT as the password. |
+| Scopes, M0 | **Work Items: Read**. It covers the WIQL, work-item batch and fields calls; `connectionData` (identity) needs no specific scope. |
+| Scopes, M1 on | **Work Items: Read & write**, for state, estimate, range and hours writes. Replace the M0 token when M1 starts. |
+| Model-facing MCP | Gets its own PAT with **Work Items: Read** only, so the model never holds write scope. |
+| Storage | `dpapi:azdo` (see above). Never in config, never logged. |
+| Expiry | Set by hand: the owner copies the expiry date shown when the PAT was created into `workItems.auth.expiresAt` (`yyyy-MM-dd`). Startup refuses an expired PAT and warns from `auth.expiryWarnDays` days before. While running, the poller re-checks it every tick: a warning at most once a day, and on expiry it logs `auth.pat-expired` and stops polling. A 401/403 while polling logs `auth.failed` and backs off exponentially, up to an hour. The email alert joins in M5. |
+| Rotation | Create the new PAT, run `secret set azdo`, update `expiresAt`, restart. |
 
 ### Languages
 
@@ -339,14 +356,16 @@ Common flags: `--output-format json --permission-mode acceptEdits --allowedTools
 | Agent acting on another person's tickets | [Owner identity](#owner-identity) checks. |
 | Gate email read as its own approval, or a spoofed approval | [Reply validation](#reply-validation). |
 | Secrets in plain text | DevOps and Graph tokens stored with Windows DPAPI. No `ANTHROPIC_API_KEY` in the environment, because it would override the claude.ai login and disable Chrome. |
-| Client data leaking into this repo | Real values only in git-ignored `config.local.json` and `/data/`. A pre-commit hook rejects the terms in `forbiddenTerms`, read from `config.local.json`. |
+| Client data leaking into this repo | Real values only in git-ignored `config.local.json` and `/data/`. Pre-commit, commit-msg and pre-push hooks (installed by `npm install`, unless `--ignore-scripts` or an existing `core.hooksPath`; then `npm run hooks:install`) reject the terms in `forbiddenTerms`, read from `config.local.json`, ignoring case and separators, in content, paths, messages, ref names and author/committer identities. Binary files they can't scan are rejected unless `forbiddenTermsBinaryAllow` lists them. `check` and `start` warn (`hooks.not-installed`) while the hooks are inactive. |
 | Runaway loops | `workflow.maxTurns` per phase, `workflow.maxReviewRounds`, `workflow.maxFixCycles`, `workflow.maxOwnerChanges`, then `BLOCKED`. |
 
 ## Operations
 
 | Concern | Handling |
 |---|---|
+| DevOps PAT expiry | Startup refuses an expired PAT (`workItems.auth.expiresAt`) and logs a warning `auth.expiryWarnDays` days before; the running poller re-checks daily and stops on expiry, and the process then exits with code 2 so Task Scheduler's restart-on-failure sees a failure (a restart fails preflight on the expired PAT; the task's restart count bounds the retries). Rotate as in [DevOps authentication](#devops-authentication). |
 | Claude login expiry | `claude auth status --text` at `schedule.authCheckAt` each run day. Email `auth.expiryWarnDays` days before `credential_expires_at`. Renew with `/login` over RDP. |
+| Runner setup | Disable sleep and hibernation on the runner (power plan, on AC and battery) at least while `schedule.runWindow` is active: a sleeping host stops polling and kills any run in progress. |
 | Reboot or logoff | Task Scheduler restarts the orchestrator at logon. With `schedule.startupEmail`, a timer sends a "running" email at `schedule.runWindow.start` on each run day, whether or not the process restarted. No email by `runWindow.start` + `schedule.startupGraceMinutes` means the runner is down. The agent cannot report its own absence. |
 | End of the run window | No new phase starts after `schedule.noNewPhaseAfter`. A phase already running may finish past `schedule.runWindow.end`, bounded by its `maxTurns`; it is never killed mid-turn. Work resumes the next run day from the stored `session_id`. |
 | Local certificates | Trusted local dev certificates (e.g. mkcert), already accepted by Kaspersky on the runner. |
@@ -361,16 +380,17 @@ Common flags: `--output-format json --permission-mode acceptEdits --allowedTools
 
 ## Decisions already made
 
-- Range fields: Start Date / Finish Date (reference names still to verify against the process fields API at startup).
+- Range fields: Start Date / Finish Date. Their reference names are verified against the fields API at startup; a missing name stops startup.
+- DevOps auth: PAT over HTTP Basic, scopes per milestone, expiry tracked by hand in config. See [DevOps authentication](#devops-authentication).
 - Work blocks: 09:00–13:00 and 14:00–18:00, Monday to Friday.
 - Approval channel: email from the owner's mailbox to itself.
+- First start: no baseline. The first poll ingests every New work item already assigned to the owner.
 
 ## Open items
 
 | # | Item | Blocks |
 |---|---|---|
 | 1 | Mailbox IT: can a user consent to `Mail.Read` + `Mail.Send` + `offline_access` for a personal app, or does an admin need to approve it? Plan B is Outlook Web through Chrome. | M1 |
-| 2 | DevOps auth for the orchestrator and the MCP: Entra or PAT (`pat` in the example is provisional) | M0 |
 | 3 | Branch naming convention in the project repo | M2 |
 | 4 | PR template and conventions in the project repo | M4 |
 | 5 | Commands to run back end + front end locally (ports, seed data, test user) | M3 |
@@ -380,6 +400,10 @@ Common flags: `--output-format json --permission-mode acceptEdits --allowedTools
 | 9 | Load the holidays list | M1 |
 | 10 | Should the planner also avoid meetings in the owner's Outlook calendar? Needs `Calendars.Read`. | Later |
 | 11 | Check which headers Graph returns on self-sent mail inside the tenant, to finalize reply validation rule 3 | M1 |
+| 12 | DPAPI secrets (`data/<owner-hash>/secrets/`) can be decrypted by any process running as the same Windows user, including a spawned `claude -p`. Before the model runs: deny it read access to `data/**/secrets` (and the rest of `data/`), and/or add per-secret DPAPI entropy kept outside the secret file. | M1 |
+| 13 | Re-verify the `gh` identity (`gh api user` = `owner.githubAccount`) immediately before every code-host write (push, PR, merge), not only at startup: the active account can change while the orchestrator runs. | M2 |
+| 14 | Inbox hardening: cap `attempts` per event so a poison event goes to a dead-letter state instead of replaying forever, and make `complete()` check that the caller still holds the lease (claimed_at / lease owner) so an expired claim can't complete an event re-claimed by another worker. | M1 |
+| 15 | Poller: on HTTP 429 wait for `Retry-After` (already parsed into `AzureDevOpsHttpError.retryAfterSeconds`) instead of the normal interval. | M1 |
 
 ## Milestones
 

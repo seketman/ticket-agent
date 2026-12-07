@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Rejects staged content containing any forbiddenTerms from config.local.json.
+# Installed by `npm install` (the prepare script) or `npm run hooks:install`:
+# sets core.hooksPath=.githooks for this repo only.
+set -euo pipefail
+repo_root="$(git rev-parse --show-toplevel)"
+if ! command -v node >/dev/null 2>&1; then
+  echo "forbidden-terms: commit rejected, node was not found on PATH." >&2
+  exit 1
+fi
+exec node "$repo_root/scripts/forbidden-terms.mjs"

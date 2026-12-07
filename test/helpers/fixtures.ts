@@ -1,0 +1,43 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import type { Config } from '../../src/config/schema.js';
+import type { Logger } from '../../src/logging/logger.js';
+import type { WorkItemSummary } from '../../src/core/ports.js';
+
+const root = path.resolve(import.meta.dirname, '..', '..');
+
+/** config.example.json with M0 placeholders filled by neutral test values. */
+export function validRawConfig(): Record<string, any> {
+  const raw = JSON.parse(readFileSync(path.join(root, 'config.example.json'), 'utf8'));
+  raw.forbiddenTerms = ['acme-secret', 'example-corp'];
+  raw.timezone = 'UTC';
+  raw.owner = { email: 'owner@example.com', githubAccount: 'example-owner' };
+  raw.language.work = 'en';
+  raw.language.owner = 'en';
+  raw.workItems.organizationUrl = 'https://dev.azure.com/example-org';
+  raw.workItems.project = 'Example Project';
+  raw.workItems.auth = { method: 'pat', secretRef: 'env:AZDO_PAT', expiresAt: '2099-12-31' };
+  raw.codeHost.repo = 'example-org/example-repo';
+  return raw;
+}
+
+export function silentLogger(): Logger & { lines: Array<{ level: string; event: string; data?: unknown }> } {
+  const lines: Array<{ level: string; event: string; data?: unknown }> = [];
+  const push = (level: string) => (event: string, data?: unknown) => lines.push({ level, event, data });
+  return { lines, debug: push('debug'), info: push('info'), warn: push('warn'), error: push('error'), redact: () => {} };
+}
+
+export function workItem(id: number, overrides: Partial<WorkItemSummary> = {}): WorkItemSummary {
+  return {
+    id,
+    title: `Item ${id}`,
+    state: 'New',
+    type: 'Task',
+    assignedTo: 'owner@example.com',
+    changedDate: '2026-01-05T10:00:00Z',
+    url: `https://dev.azure.com/example-org/Example%20Project/_workitems/edit/${id}`,
+    ...overrides,
+  };
+}
+
+export type { Config };

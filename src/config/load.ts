@@ -1,0 +1,98 @@
+import { readFileSync, existsSync } from 'node:fs';
+import path from 'node:path';
+import { configSchema, type Config } from './schema.js';
+
+export class ConfigError extends Error {
+  constructor(
+    message: string,
+    readonly problems: string[] = [],
+  ) {
+    super(problems.length ? `${message}\n  - ${problems.join('\n  - ')}` : message);
+    this.name = 'ConfigError';
+  }
+}
+
+export interface LoadedConfig {
+  config: Config;
+  /** Absolute path of the config file that was loaded. */
+  configPath: string;
+  /** Directory holding the config file; `data/` is resolved against it. */
+  baseDir: string;
+}
+
+/** Fields M0 actually uses: they must not still hold `<placeholder>` values. */
+const REQUIRED_REAL_VALUES: ReadonlyArray<readonly string[]> = [
+  ['timezone'],
+  ['owner', 'email'],
+  ['owner', 'githubAccount'],
+  ['workItems', 'organizationUrl'],
+  ['workItems', 'project'],
+  ['workItems', 'auth', 'secretRef'],
+  ['workItems', 'auth', 'expiresAt'],
+  ['codeHost', 'repo'],
+];
+
+const PLACEHOLDER = /<[^<>]+>/;
+
+function getPath(obj: unknown, keys: readonly string[]): unknown {
+  let cur: unknown = obj;
+  for (const k of keys) {
+    if (cur === null || typeof cur !== 'object') return undefined;
+    cur = (cur as Record<string, unknown>)[k];
+  }
+  return cur;
+}
+
+export function findPlaceholders(raw: unknown): string[] {
+  const problems: string[] = [];
+  for (const keys of REQUIRED_REAL_VALUES) {
+    const value = getPath(raw, keys);
+    if (typeof value === 'string' && PLACEHOLDER.test(value)) {
+      problems.push(`${keys.join('.')}: still a placeholder ("${value}"); set the real value in config.local.json`);
+    }
+  }
+  const terms = getPath(raw, ['forbiddenTerms']);
+  if (Array.isArray(terms) && terms.some((t) => typeof t === 'string' && PLACEHOLDER.test(t))) {
+    problems.push('forbiddenTerms: still contains placeholders; list the real terms in config.local.json');
+  }
+  return problems;
+}
+
+/** Validates an already-parsed config object. Throws ConfigError listing every problem. */
+export function parseConfig(raw: unknown): Config {
+  const placeholders = findPlaceholders(raw);
+  const reported = new Set(placeholders.map((p) => p.slice(0, p.indexOf(':'))));
+  const result = configSchema.safeParse(raw);
+  const schemaProblems = result.success
+    ? []
+    : result.error.issues
+        .map((i) => ({ path: i.path.length ? i.path.join('.') : '(root)', message: i.message }))
+        // A placeholder already explains why the value is invalid.
+        .filter((i) => !reported.has(i.path) && !(i.path.startsWith('forbiddenTerms') && reported.has('forbiddenTerms')))
+        .map((i) => `${i.path}: ${i.message}`);
+  const problems = [...placeholders, ...schemaProblems];
+  if (problems.length || !result.success) {
+    throw new ConfigError('Invalid configuration:', problems);
+  }
+  return result.data;
+}
+
+export function defaultConfigPath(cwd = process.cwd()): string {
+  return path.resolve(process.env.TICKET_AGENT_CONFIG ?? path.join(cwd, 'config.local.json'));
+}
+
+export function loadConfig(configPath = defaultConfigPath()): LoadedConfig {
+  const abs = path.resolve(configPath);
+  if (!existsSync(abs)) {
+    throw new ConfigError(
+      `Config file not found: ${abs}. Copy config.example.json to config.local.json and fill in the real values.`,
+    );
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(abs, 'utf8'));
+  } catch (err) {
+    throw new ConfigError(`Config file is not valid JSON: ${abs} (${(err as Error).message})`);
+  }
+  return { config: parseConfig(raw), configPath: abs, baseDir: path.dirname(abs) };
+}

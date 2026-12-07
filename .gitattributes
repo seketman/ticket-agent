@@ -1,0 +1,7 @@
+* text=auto
+# Hooks and shell scripts run in Git for Windows' bash: keep LF.
+.githooks/* text eol=lf
+*.sh text eol=lf
+*.mjs text eol=lf
+# PowerShell scripts are run on Windows.
+*.ps1 text eol=crlf

@@ -2,12 +2,22 @@
 /config.local.json
 *.local.json
 
-# Runtime state: per-owner database, worktrees, logs and artifacts
-/data/
+# Runtime state: per-owner database, worktrees, logs and artifacts. Ignored at
+# any depth, so data stays out of git even when the config lives in a subdirectory.
+**/data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.lock.info
+*.dpapi
 
 # Secrets
 *.pem
 *.key
+*.pfx
+*.p12
+.npmrc
 .env
 .env.*
 !.env.example
@@ -15,6 +25,7 @@
 # Node
 node_modules/
 /dist/
+/coverage/
 
 # OS / editor
 .DS_Store
