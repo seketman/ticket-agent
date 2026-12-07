@@ -2,9 +2,10 @@ import { z } from 'zod';
 
 /**
  * Config schema. Sections used by M0 (owner, workItems, codeHost identity,
- * polling, schedule.runWindow, auth) are validated strictly. Sections that
- * later milestones consume (mailbox, design, app, stack, workflow) are
- * validated for shape only, so an M0 install can keep their placeholders.
+ * polling, schedule.runWindow, auth, and heartbeat when enabled) are validated
+ * strictly. Sections that later milestones consume (mailbox, design, app,
+ * stack, workflow) are validated for shape only, so an M0 install can keep
+ * their placeholders.
  */
 
 const hhmm = z
@@ -61,6 +62,53 @@ export const secretRef = z
 export const WORK_ITEM_QUERIES = ['assigned-and-new'] as const;
 
 const fieldRef = z.string().regex(/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/, 'expected a field reference name');
+
+/**
+ * "<owner>/<name>" of a GitHub repository. Single source: the status
+ * publisher re-checks it before building a URL.
+ */
+export const GITHUB_REPO = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.\.?$)[A-Za-z0-9_.-]{1,100}$/;
+
+/** A relative file path inside a repository: "/"-separated, no empty, "." or ".." segments. */
+export const REPO_FILE_PATH = /^(?!\.\.?(?:\/|$))(?!.*\/\.\.?(?:\/|$))[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/;
+
+const heartbeatEnabled = z
+  .object({
+    enabled: z.literal(true),
+    /** A private repository that holds only status files. */
+    repo: z.string().regex(GITHUB_REPO, 'expected "<owner>/<name>" of a GitHub repository'),
+    /** Defaults to "status/<owner-hash>.json". */
+    path: z
+      .string()
+      .max(255)
+      .regex(REPO_FILE_PATH, 'expected a relative path such as "status/runner.json" (no leading "/", no ".." segments)')
+      .optional(),
+    intervalSeconds: z.number().int().min(60).max(3600).default(900),
+    auth: z
+      .object({
+        /** A fine-grained GitHub PAT scoped to `repo` only (Contents: read & write). */
+        secretRef,
+        /** Token expiry as shown when it was created. Set by hand; feeds `auth.expiryWarnDays`. */
+        expiresAt: isoDate,
+      })
+      .strict(),
+  })
+  .strict();
+
+/** Disabled: nothing runs, so the other values may keep their placeholders. */
+const heartbeatDisabled = z
+  .object({
+    enabled: z.literal(false),
+    repo: z.string().optional(),
+    path: z.string().optional(),
+    intervalSeconds: z.number().optional(),
+    auth: z.object({ secretRef: z.string().optional(), expiresAt: z.string().optional() }).strict().optional(),
+  })
+  .strict();
+
+const heartbeat = z.discriminatedUnion('enabled', [heartbeatEnabled, heartbeatDisabled]);
+
+export type HeartbeatConfig = z.infer<typeof heartbeatEnabled>;
 
 const timeRange = z
   .object({ start: hhmm, end: hhmm })
@@ -139,6 +187,8 @@ export const configSchema = z
       slotGranularityMinutes: z.number().int().min(1).max(240),
     }),
     auth: z.object({ expiryWarnDays: z.number().int().min(0) }),
+    /** Outbound liveness status for the owner. Omitted means disabled. */
+    heartbeat: heartbeat.optional(),
     workflow: z.object({
       maxReviewRounds: z.number().int().min(1),
       maxFixCycles: z.number().int().min(1),

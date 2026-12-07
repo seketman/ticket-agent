@@ -66,6 +66,12 @@
     "slotGranularityMinutes": 30
   },
   "auth": { "expiryWarnDays": 3 },
+  "heartbeat": {
+    "enabled": false,
+    "repo": "<owner>/<status-repo>",
+    "intervalSeconds": 900,
+    "auth": { "secretRef": "dpapi:heartbeat", "expiresAt": "<yyyy-MM-dd>" }
+  },
   "workflow": {
     "maxReviewRounds": 5,
     "maxFixCycles": 3,

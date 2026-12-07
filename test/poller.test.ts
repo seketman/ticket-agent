@@ -277,4 +277,46 @@ describe('assignment poller loop', () => {
     ]);
     await poller.stop();
   });
+
+  it('snapshot() reports the last real poll, failures, the run window and PAT days, without touching privates', async () => {
+    let now = new Date('2026-01-05T10:00:00Z'); // Monday, inside the window
+    const { poller } = scripted([async () => [], () => Promise.reject(authError())], {
+      now: () => now,
+      patExpiry: { expiresAt: '2026-01-15', warnDays: 3 },
+    });
+    expect(poller.snapshot()).toEqual({
+      lastPollAt: null,
+      lastPollOk: null,
+      consecutiveAuthFailures: 0,
+      insideRunWindow: true,
+      patExpiresInDays: 9,
+    });
+    poller.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(poller.snapshot()).toMatchObject({ lastPollAt: '2026-01-05T10:00:00.000Z', lastPollOk: true });
+
+    now = new Date('2026-01-05T10:05:00Z');
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(poller.snapshot()).toMatchObject({ lastPollAt: '2026-01-05T10:05:00.000Z', lastPollOk: false, consecutiveAuthFailures: 1 });
+
+    now = new Date('2026-01-05T20:00:00Z'); // outside: a skipped poll changes nothing
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(poller.snapshot()).toMatchObject({ lastPollAt: '2026-01-05T10:05:00.000Z', lastPollOk: false, insideRunWindow: false });
+    await poller.stop();
+  });
+
+  it('snapshot() blames the tracker only: a local inbox error after a good tracker answer keeps lastPollOk true', async () => {
+    const { poller, logger } = scripted([async () => [workItem(1)]], {
+      inbox: {
+        recordNewAssignment: () => {
+          throw new Error('database is locked');
+        },
+      },
+    });
+    poller.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(logger.lines.find((l) => l.event === 'poll.failed')).toBeDefined();
+    expect(poller.snapshot()).toMatchObject({ lastPollAt: MONDAY_10.toISOString(), lastPollOk: true });
+    await poller.stop();
+  });
 });

@@ -4,13 +4,15 @@ import type { Config } from './config/schema.js';
 import { AzureDevOpsHttp, type FetchFn } from './adapters/azure-devops/http.js';
 import { AzureDevOpsWorkItemReader } from './adapters/azure-devops/workItemReader.js';
 import { GhIdentity } from './adapters/github/ghIdentity.js';
+import { GitHubStatusPublisher } from './adapters/github/statusPublisher.js';
+import { appVersion, buildHeartbeatStatus, Heartbeat, heartbeatTarget } from './core/heartbeat.js';
 import { warnIfHooksMissing } from './core/hooksCheck.js';
 import { verifyOwnerIdentity } from './core/identity.js';
 import { acquireLock } from './core/lock.js';
 import { dataPaths, type DataPaths } from './core/ownerHash.js';
 import { patExpiryStatus } from './core/patExpiry.js';
 import { AssignmentPoller, type PollerHaltReason } from './core/poller.js';
-import type { CodeHostIdentity, WorkItemReader } from './core/ports.js';
+import type { CodeHostIdentity, StatusPublisher, StatusPublisherAccess, WorkItemReader } from './core/ports.js';
 import { runProcess, scrubbedRunner, type ProcessRunner } from './core/process.js';
 import { createJsonlLogger, errorFields, type Logger } from './logging/logger.js';
 import { registerSecret } from './logging/redact.js';
@@ -27,9 +29,9 @@ export class StartupError extends Error {
   }
 }
 
-/** Every secret ref in the config. `env:` ones are removed from child process environments. */
+/** Every secret ref in use. `env:` ones are removed from child process environments. A disabled heartbeat's ref is not in use. */
 export function secretRefs(config: Config): string[] {
-  return [config.workItems.auth.secretRef, config.mailbox.auth.secretRef].filter(Boolean);
+  return [config.workItems.auth.secretRef, config.mailbox.auth.secretRef, heartbeatTarget(config)?.auth.secretRef ?? ''].filter(Boolean);
 }
 
 export function createSecretStore(paths: DataPaths, config: Config, run: ProcessRunner = runProcess): SecretStore {
@@ -42,6 +44,8 @@ export function createSecretStore(paths: DataPaths, config: Config, run: Process
 export interface Adapters {
   workItems: WorkItemReader;
   codeHost: CodeHostIdentity;
+  /** Present only when the heartbeat is enabled. */
+  statusPublisher?: StatusPublisher & StatusPublisherAccess;
 }
 
 export async function buildAdapters(
@@ -55,10 +59,19 @@ export async function buildAdapters(
   registerSecret(pat);
   logger.redact(pat);
   const http = new AzureDevOpsHttp(config.workItems.organizationUrl, pat, io.fetchFn);
+  const heartbeat = heartbeatTarget(config);
+  let statusPublisher: GitHubStatusPublisher | undefined;
+  if (heartbeat) {
+    const token = await secrets.resolve(heartbeat.auth.secretRef);
+    registerSecret(token);
+    logger.redact(token);
+    statusPublisher = new GitHubStatusPublisher({ repo: heartbeat.repo, path: heartbeat.path, token, fetchFn: io.fetchFn });
+  }
   return {
     workItems: new AzureDevOpsWorkItemReader(http, config.workItems, config.owner.email, logger),
     // Children never inherit env: secrets (e.g. the PAT); see scrubbedRunner.
     codeHost: new GhIdentity(scrubbedRunner(io.run ?? runProcess, secretRefs(config))),
+    ...(statusPublisher ? { statusPublisher } : {}),
   };
 }
 
@@ -133,6 +146,55 @@ export interface OrchestratorDeps {
   openDb?: (file: string) => DatabaseSync;
   /** This package's directory; when given, a missing git-hooks install is logged as a warning. */
   packageDir?: string;
+  /** Upper bound for the final heartbeat publish in stop(). */
+  heartbeatStopTimeoutMs?: number;
+}
+
+/** Starts the heartbeat when configured. Its failures are logged, never thrown. */
+function startHeartbeat(
+  config: Config,
+  adapters: Adapters,
+  poller: AssignmentPoller,
+  inbox: Inbox,
+  logger: Logger,
+  deps: OrchestratorDeps,
+): Heartbeat | undefined {
+  const target = heartbeatTarget(config);
+  if (!target || !adapters.statusPublisher) return undefined;
+  const startedAt = new Date().toISOString();
+  const version = appVersion(deps.packageDir);
+  const warnDays = config.auth.expiryWarnDays;
+  const heartbeat = new Heartbeat({
+    publisher: adapters.statusPublisher,
+    // Repo privacy is enforced here at runtime too, not only by `check`: checked before the first publish.
+    access: adapters.statusPublisher,
+    logger,
+    intervalSeconds: target.intervalSeconds,
+    stopTimeoutMs: deps.heartbeatStopTimeoutMs,
+    patExpiry: { expiresAt: target.auth.expiresAt, warnDays },
+    status: (state, reason) => {
+      const now = new Date();
+      let pendingCount: number | null = null;
+      try {
+        pendingCount = inbox.pendingCount();
+      } catch {
+        // The database may be unavailable; the heartbeat still goes out.
+      }
+      return buildHeartbeatStatus({
+        state,
+        reason,
+        now,
+        startedAt,
+        version,
+        poller: poller.snapshot(),
+        pendingCount,
+        heartbeatPatExpiresInDays: patExpiryStatus(target.auth.expiresAt, warnDays, now).daysLeft,
+      });
+    },
+  });
+  heartbeat.start();
+  logger.info('heartbeat.started', { intervalSeconds: target.intervalSeconds });
+  return heartbeat;
 }
 
 /** Full startup: lock, database, secrets, preflight, poller. On any failure everything acquired is released. */
@@ -175,6 +237,10 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
     poller.start();
     logger.info('orchestrator.started', { intervalSeconds: config.polling.intervalSeconds });
 
+    const heartbeat = startHeartbeat(config, adapters, poller, inbox, logger, deps);
+    // Registered before runUntilStopped sees `halted`, so 'halted' is recorded before stop() runs.
+    void poller.halted.then((reason) => heartbeat?.halt(reason));
+
     const openDb = db;
     const releaseLock = release;
     let stopping: Promise<void> | undefined;
@@ -182,6 +248,12 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
       try {
         await poller.stop();
       } finally {
+        try {
+          // Best effort and bounded; before closing the database, which the status reads.
+          await heartbeat?.stop();
+        } catch {
+          // stop() never rejects; guarded anyway so the database always closes and the lock is always freed.
+        }
         try {
           openDb.close();
         } finally {

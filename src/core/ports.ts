@@ -3,9 +3,13 @@
  * config. Each port is split into the slice a milestone needs, so an adapter
  * implements exactly what it supports and nothing is faked.
  *
- * M0 implements `WorkItemReader` (Azure DevOps) and `CodeHostIdentity` (GitHub).
+ * M0 implements `WorkItemReader` (Azure DevOps), `CodeHostIdentity` (GitHub)
+ * and `StatusPublisher` (GitHub Contents API, for the heartbeat).
  * Everything else is declared here and implemented in later milestones.
  */
+
+// Type-only, so erased at runtime: no import cycle with poller.ts, which imports this module.
+import type { PollerHaltReason } from './poller.js';
 
 // ---------------------------------------------------------------- work items
 
@@ -167,4 +171,52 @@ export type NotificationKind = 'startup' | 'error' | 'blocked' | 'auth-expiry' |
 
 export interface Notifier {
   notify(kind: NotificationKind, subject: string, body: string): Promise<void>;
+}
+
+// ------------------------------------------------------------------ heartbeat
+
+export type HeartbeatState = 'running' | 'halted' | 'stopped';
+
+/** Why a halted orchestrator stopped: the poller's own reasons, never free text. */
+export type HeartbeatHaltReason = PollerHaltReason;
+
+/**
+ * The status the orchestrator publishes so the owner can check, from another
+ * machine, that it is alive. Process and counter data only: never work item
+ * ids or titles, emails, URLs, host names or any other client data.
+ */
+export interface HeartbeatStatus {
+  schemaVersion: 1;
+  state: HeartbeatState;
+  /** Only when `state` is 'halted', and only a known reason (see POLLER_HALT_REASONS). */
+  reason?: HeartbeatHaltReason;
+  /** ISO 8601, UTC. */
+  updatedAt: string;
+  /** ISO 8601, UTC: when this orchestrator process started. */
+  startedAt: string;
+  pid: number;
+  app: { version: string };
+  node: string;
+  platform: string;
+  poller: {
+    /** Last poll that reached the tracker (skipped polls outside the run window do not count). */
+    lastPollAt: string | null;
+    lastPollOk: boolean | null;
+    consecutiveAuthFailures: number;
+    insideRunWindow: boolean;
+    /** Days until the DevOps PAT expiry date; null when unknown. */
+    patExpiresInDays: number | null;
+  };
+  inbox: { pendingCount: number | null };
+  heartbeat: { patExpiresInDays: number | null };
+}
+
+/** Writes the heartbeat status somewhere the owner can read it without an inbound port. */
+export interface StatusPublisher {
+  publish(status: HeartbeatStatus): Promise<void>;
+}
+
+/** Read-only probe used by `check`: proves the credential can see the status location, without writing. */
+export interface StatusPublisherAccess {
+  checkAccess(): Promise<{ private: boolean }>;
 }

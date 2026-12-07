@@ -83,7 +83,7 @@ The agent only touches ticket branches and merges PRs into the base branch. It n
 | Time-slot planner | Deterministic module over the `time_slots` table. |
 | Scheduling | Task Scheduler starts the orchestrator at logon. The orchestrator enforces `schedule.runWindow` itself. |
 | Deployment | `git pull` from the private repo and restart. No inbound ports. |
-| Monitoring | Outbound email (startup, gates, errors, digest at `schedule.digestAt`) plus JSONL logs per ticket. Read them over RDP when needed. |
+| Monitoring | Outbound email (startup, gates, errors, digest at `schedule.digestAt`) plus JSONL logs per ticket. Read them over RDP when needed. Liveness: the outbound [heartbeat](#heartbeat) status file. |
 
 ### Storage layout (all git-ignored under `/data/`)
 
@@ -107,6 +107,7 @@ The core depends on ports; config picks one adapter per port. To reuse the agent
 | `DesignSource` | Resolve design links in a ticket to frames and screenshots | Figma MCP | None needed |
 | `AppRunner` | Start, health-check and stop the app locally for smoke tests | Command lists from config | Docker Compose |
 | `Notifier` | Startup, errors, blocks, auth warnings, daily digest | Same as `ApprovalMailbox` | Teams, Slack |
+| `StatusPublisher` | Publish the [heartbeat](#heartbeat) status file | GitHub REST Contents API, own fine-grained PAT | Any outbound store the owner can read |
 
 Model-facing tools (MCP servers) are also generated from config: the orchestrator writes a per-run `--mcp-config` file from the active profile, so no server URL or org name is committed.
 
@@ -179,13 +180,20 @@ Model-facing tools (MCP servers) are also generated from config: the orchestrato
     "slotGranularityMinutes": 30
   },
   "auth": { "expiryWarnDays": 3 },
+  "heartbeat": {                                    // optional; see Heartbeat. Disabled: nothing runs and placeholders are allowed
+    "enabled": false,
+    "repo": "<owner>/<status-repo>",                // a PRIVATE GitHub repo that holds only status files
+    // "path": "status/<owner-hash>.json",          // optional; this is the default. Relative, no ".." segments
+    "intervalSeconds": 900,                         // 60–3600, default 900
+    "auth": { "secretRef": "dpapi:heartbeat", "expiresAt": "<yyyy-MM-dd>" }   // fine-grained GitHub PAT; expiresAt set by hand
+  },
   "workflow": { "maxReviewRounds": 5, "maxFixCycles": 3, "maxOwnerChanges": 5, "worktreeRetentionDays": 7, "maxTurns": { "analyze": 40, "implement": 120, "review": 40, "smoke": 60, "pr": 20 } }
 }
 ```
 
 Secrets are never in config, only `secretRef` pointers. On the runner they are `dpapi:<name>`, resolved through Windows DPAPI and stored with `ticket-agent secret set <name>` under `data/<owner-hash>/secrets/`. For development on macOS, `env:<VAR>` reads an environment variable instead.
 
-Startup validation fails fast and lists every problem: schema errors, values in the fields M0 uses that are still `<placeholders>`, and `workItems.fields` reference names that don't exist in the project (checked against the DevOps fields API; a missing name stops startup, because later milestones write to those fields).
+Startup validation fails fast and lists every problem: schema errors, values in the fields M0 uses that are still `<placeholders>` (the `heartbeat` values too, once `heartbeat.enabled` is true), and `workItems.fields` reference names that don't exist in the project (checked against the DevOps fields API; a missing name stops startup, because later milestones write to those fields).
 
 ### DevOps authentication
 
@@ -355,7 +363,7 @@ Common flags: `--output-format json --permission-mode acceptEdits --allowedTools
 | Runs with admin rights | Runs as the owner's normal Windows user, never elevated. |
 | Agent acting on another person's tickets | [Owner identity](#owner-identity) checks. |
 | Gate email read as its own approval, or a spoofed approval | [Reply validation](#reply-validation). |
-| Secrets in plain text | DevOps and Graph tokens stored with Windows DPAPI. No `ANTHROPIC_API_KEY` in the environment, because it would override the claude.ai login and disable Chrome. |
+| Secrets in plain text | DevOps, Graph and heartbeat tokens stored with Windows DPAPI. No `ANTHROPIC_API_KEY` in the environment, because it would override the claude.ai login and disable Chrome. |
 | Client data leaking into this repo | Real values only in git-ignored `config.local.json` and `/data/`. Pre-commit, commit-msg and pre-push hooks (installed by `npm install`, unless `--ignore-scripts` or an existing `core.hooksPath`; then `npm run hooks:install`) reject the terms in `forbiddenTerms`, read from `config.local.json`, ignoring case and separators, in content, paths, messages, ref names and author/committer identities. Binary files they can't scan are rejected unless `forbiddenTermsBinaryAllow` lists them. `check` and `start` warn (`hooks.not-installed`) while the hooks are inactive. |
 | Runaway loops | `workflow.maxTurns` per phase, `workflow.maxReviewRounds`, `workflow.maxFixCycles`, `workflow.maxOwnerChanges`, then `BLOCKED`. |
 
@@ -367,10 +375,43 @@ Common flags: `--output-format json --permission-mode acceptEdits --allowedTools
 | Claude login expiry | `claude auth status --text` at `schedule.authCheckAt` each run day. Email `auth.expiryWarnDays` days before `credential_expires_at`. Renew with `/login` over RDP. |
 | Runner setup | Disable sleep and hibernation on the runner (power plan, on AC and battery) at least while `schedule.runWindow` is active: a sleeping host stops polling and kills any run in progress. |
 | Reboot or logoff | Task Scheduler restarts the orchestrator at logon. With `schedule.startupEmail`, a timer sends a "running" email at `schedule.runWindow.start` on each run day, whether or not the process restarted. No email by `runWindow.start` + `schedule.startupGraceMinutes` means the runner is down. The agent cannot report its own absence. |
+| Runner liveness | The [heartbeat](#heartbeat) rewrites a status file every `heartbeat.intervalSeconds`; the owner reads it from another machine with `scripts/heartbeat-status.mjs`. A stale file is how an absence shows up, since a dead process cannot report one. |
 | End of the run window | No new phase starts after `schedule.noNewPhaseAfter`. A phase already running may finish past `schedule.runWindow.end`, bounded by its `maxTurns`; it is never killed mid-turn. Work resumes the next run day from the stored `session_id`. |
 | Local certificates | Trusted local dev certificates (e.g. mkcert), already accepted by Kaspersky on the runner. |
 | Worktree cleanup | Removed on `RESOLVED`; kept `workflow.worktreeRetentionDays` days on `REASSIGNED`. |
 | Logs | `data/<owner-hash>/logs/<ticket-id>.jsonl`. |
+
+### Heartbeat
+
+Lets the owner check from another machine, with no inbound port, that the orchestrator is alive. While `heartbeat.enabled` is true, the orchestrator writes a small JSON status file into a **private** GitHub repository through the REST Contents API (`GET` the file's sha, then `PUT /repos/{owner}/{repo}/contents/{path}`; a 409/422 sha conflict re-reads the sha and retries once). The base URL is fixed to `https://api.github.com`. It never uses the `gh` CLI: `gh` carries the owner's code-host identity, and the heartbeat must not.
+
+| Aspect | Decision |
+|---|---|
+| Lifecycle | `running` once the poller has started, then every `heartbeat.intervalSeconds` (start to start, never overlapping, on a timer that never keeps the process alive or delays the poller). `halted` with `reason` (e.g. `pat-expired`) when the orchestrator halts by itself. `stopped` during `stop()`, unless halted: best effort, bounded by a few seconds, and always before the database closes and the lock is freed, which it can never prevent. |
+| Failures | Never crash or stop the orchestrator. `heartbeat.failed` (warn, with the error kind) once per failure streak, `heartbeat.recovered` when a publish works again. A refused token (401/403, or 404: GitHub hides a private repo the token can't see) backs off exponentially: the next attempt waits `intervalSeconds × 2^failures` (so the first auth failure already waits twice the interval), capped at an hour. Once `stop()` returns, even after its timeout, anything still queued is dropped, so a late `stopped` cannot overwrite a newer process's `running`; a request already on the network may still land. Error messages carry method, path and status only: never a response body or the token. |
+| Payload | `schemaVersion`, `state`, `reason` (halted only), `updatedAt`, `startedAt`, `pid`, `app.version`, `node`, `platform`, `poller` (`lastPollAt`, `lastPollOk`, `consecutiveAuthFailures`, `insideRunWindow`, `patExpiresInDays`), `inbox.pendingCount`, `heartbeat.patExpiresInDays`. **No client data:** no work item ids or titles, emails, organization URLs or host names. `reason` comes from a fixed allowlist (today only `pat-expired`), never free text. The default path is `status/<owner-hash>.json`: the hash is an unsalted, truncated SHA-256 of the owner's email, so it keeps the name out of sight of a casual reader, but anyone who guesses the email can confirm it. It is only visible inside the private repo. |
+| Repository | Private, holding status files only. `check` refuses a public one, and so does the running orchestrator: before its first publish it reads the repo (`GET /repos/{owner}/{repo}`, without blocking or failing startup); a public repo logs `heartbeat.repo-public` (error) and nothing is ever published by that process. A failed check counts as a failed publish (logged, backed off, retried) and nothing is written until a check confirms the repo is private. Each publish is a commit (96 a day at the default interval); squash or recreate the repo if the history ever matters. |
+| `check` | Writes nothing: `GET /repos/{owner}/{repo}` with the heartbeat token proves it can read the repo, and that the repo is private. Reports `Heartbeat: ok` or `Heartbeat: failed` (then `check` exits 1). |
+
+**Token.** A dedicated fine-grained GitHub PAT, created by the account that owns the status repo (Settings → Developer settings → Fine-grained tokens):
+
+- Repository access: **Only select repositories** → the status repo alone.
+- Permissions: **Contents: Read and write**; **Metadata: Read** (mandatory, added automatically).
+- Expiry: tracked like the DevOps PAT. Copy the expiry date shown at creation into `heartbeat.auth.expiresAt`; the heartbeat warns once a day from `auth.expiryWarnDays` days before (`heartbeat.pat-expiring`, then `heartbeat.pat-expired`), and the payload carries `heartbeat.patExpiresInDays`.
+- Storage: `secret set heartbeat` (`dpapi:heartbeat`), like the other secrets. Its `env:` ref is scrubbed from child processes and the token is redacted from logs and CLI errors.
+- Rotation: create the new token, `secret set heartbeat`, update `expiresAt`, restart.
+
+**Reading it from the owner's machine.** `scripts/heartbeat-status.mjs` (no dependencies) reads the file through the owner's own `gh` (read only), prints one line and exits with a code a monitor can act on:
+
+```sh
+node scripts/heartbeat-status.mjs --repo <owner>/<status-repo> --path status/<owner-hash>.json [--max-age 1800]
+# 0 running and updated within --max-age (default 1800 s = 2 × the default interval)
+# 1 stale: last said running, but too long ago (runner down, asleep, or offline)
+# 2 halted or stopped (the line shows the halt reason)
+# 3 the status could not be read (gh failed, no file, malformed)
+```
+
+Set `--max-age` to about twice `heartbeat.intervalSeconds`. Outside the run window the orchestrator keeps publishing as long as the process runs; a stale file outside it usually means the laptop is asleep or off.
 
 ## Verified on the runner laptop
 
@@ -384,6 +425,7 @@ Common flags: `--output-format json --permission-mode acceptEdits --allowedTools
 - DevOps auth: PAT over HTTP Basic, scopes per milestone, expiry tracked by hand in config. See [DevOps authentication](#devops-authentication).
 - Work blocks: 09:00–13:00 and 14:00–18:00, Monday to Friday.
 - Approval channel: email from the owner's mailbox to itself.
+- Liveness: outbound [heartbeat](#heartbeat) to a private GitHub repo with its own fine-grained PAT; no inbound port, no `gh`.
 - First start: no baseline. The first poll ingests every New work item already assigned to the owner.
 
 ## Open items
@@ -409,7 +451,7 @@ Common flags: `--output-format json --permission-mode acceptEdits --allowedTools
 
 | # | Delivers | Done when |
 |---|---|---|
-| M0 | Orchestrator skeleton, ports + first adapters, config schema and split, forbidden-terms pre-commit hook, SQLite inbox, work-item poller (read-only), DevOps and `gh` identity checks, Task Scheduler setup | A new assignment appears in the inbox within `polling.intervalSeconds` |
+| M0 | Orchestrator skeleton, ports + first adapters, config schema and split, forbidden-terms pre-commit hook, SQLite inbox, work-item poller (read-only), DevOps and `gh` identity checks, Task Scheduler setup, outbound heartbeat | A new assignment appears in the inbox within `polling.intervalSeconds` |
 | M1 | Graph mailbox + `/me` identity check, analyze phase, time-slot planner (allocation, re-pack, pins, `slot=`), Gate 1 email, reply validation, `APPROVE`/`REJECT`/answers handling, first ticket writes (Active, Original Estimate, Start/Finish), `REASSIGNED`, startup email | Approving a real estimate sets the ticket Active with a non-overlapping range; answers trigger re-analysis |
 | M2 | Worktrees, implement + review/fix loop, protective hooks, `BLOCKED` emails + `RETRY` | A real ticket reaches a clean review |
 | M3 | Smoke-test phase in Chrome (dedicated profile) | Screenshots saved under `artifacts/` for a real ticket |

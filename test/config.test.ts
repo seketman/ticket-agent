@@ -118,3 +118,66 @@ describe('config validation', () => {
     else expect(problemsOf(raw).some((p) => p.startsWith('workItems.organizationUrl:'))).toBe(true);
   });
 });
+
+describe('heartbeat config', () => {
+  const enabled = () => {
+    const raw = validRawConfig();
+    raw.heartbeat = { enabled: true, repo: 'example-org/status-repo', auth: { secretRef: 'env:HB_TOKEN', expiresAt: '2099-01-01' } };
+    return raw;
+  };
+
+  it('is optional, and a disabled section may keep its placeholders', () => {
+    const raw = validRawConfig();
+    expect(raw.heartbeat.enabled).toBe(false);
+    expect(raw.heartbeat.repo).toMatch(/^</); // config.example.json ships placeholders
+    expect(parseConfig(raw).heartbeat?.enabled).toBe(false);
+    delete raw.heartbeat;
+    expect(parseConfig(raw).heartbeat).toBeUndefined();
+  });
+
+  it('defaults intervalSeconds to 900 and keeps an explicit path', () => {
+    const cfg = parseConfig(enabled());
+    expect(cfg.heartbeat).toMatchObject({ enabled: true, intervalSeconds: 900 });
+    const raw = enabled();
+    raw.heartbeat.path = 'status/runner-1.json';
+    expect(parseConfig(raw).heartbeat).toMatchObject({ path: 'status/runner-1.json' });
+  });
+
+  it('reports placeholders once enabled, like the other fields in use', () => {
+    const raw = validRawConfig();
+    raw.heartbeat.enabled = true;
+    const problems = problemsOf(raw);
+    expect(problems.some((p) => p.startsWith('heartbeat.repo: still a placeholder'))).toBe(true);
+    expect(problems.some((p) => p.startsWith('heartbeat.auth.expiresAt: still a placeholder'))).toBe(true);
+    expect(problems.some((p) => p.startsWith('heartbeat.repo: expected'))).toBe(false); // not reported twice
+  });
+
+  it.each([
+    ['repo', 'not-a-repo'],
+    ['repo', 'owner/..'],
+    ['repo', 'https://github.com/owner/repo'],
+    ['path', '/status/a.json'],
+    ['path', '../a.json'],
+    ['path', 'status/../a.json'],
+    ['path', 'status//a.json'],
+    ['path', 'status\\a.json'],
+    ['intervalSeconds', 59],
+    ['intervalSeconds', 3601],
+    ['intervalSeconds', 90.5],
+  ])('rejects heartbeat.%s = %j', (key, value) => {
+    const raw = enabled();
+    raw.heartbeat[key] = value;
+    expect(problemsOf(raw).some((p) => p.startsWith(`heartbeat.${key}:`))).toBe(true);
+  });
+
+  it('rejects a plain-text token, a missing expiry and unknown keys', () => {
+    const raw = enabled();
+    raw.heartbeat.auth.secretRef = 'github_pat_plain';
+    delete raw.heartbeat.auth.expiresAt;
+    raw.heartbeat.baseUrl = 'https://example.com';
+    const problems = problemsOf(raw);
+    expect(problems.some((p) => p.startsWith('heartbeat.auth.secretRef:'))).toBe(true);
+    expect(problems.some((p) => p.startsWith('heartbeat.auth.expiresAt:'))).toBe(true);
+    expect(problems.some((p) => p.startsWith('heartbeat') && /baseUrl|unrecognized/i.test(p))).toBe(true);
+  });
+});

@@ -32,6 +32,14 @@ const REQUIRED_REAL_VALUES: ReadonlyArray<readonly string[]> = [
   ['codeHost', 'repo'],
 ];
 
+/** Checked only while `heartbeat.enabled` is true: a disabled heartbeat may keep its placeholders. */
+const HEARTBEAT_REAL_VALUES: ReadonlyArray<readonly string[]> = [
+  ['heartbeat', 'repo'],
+  ['heartbeat', 'path'],
+  ['heartbeat', 'auth', 'secretRef'],
+  ['heartbeat', 'auth', 'expiresAt'],
+];
+
 const PLACEHOLDER = /<[^<>]+>/;
 
 function getPath(obj: unknown, keys: readonly string[]): unknown {
@@ -45,7 +53,9 @@ function getPath(obj: unknown, keys: readonly string[]): unknown {
 
 export function findPlaceholders(raw: unknown): string[] {
   const problems: string[] = [];
-  for (const keys of REQUIRED_REAL_VALUES) {
+  const required =
+    getPath(raw, ['heartbeat', 'enabled']) === true ? [...REQUIRED_REAL_VALUES, ...HEARTBEAT_REAL_VALUES] : REQUIRED_REAL_VALUES;
+  for (const keys of required) {
     const value = getPath(raw, keys);
     if (typeof value === 'string' && PLACEHOLDER.test(value)) {
       problems.push(`${keys.join('.')}: still a placeholder ("${value}"); set the real value in config.local.json`);

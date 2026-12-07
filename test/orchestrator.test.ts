@@ -3,12 +3,20 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseConfig } from '../src/config/load.js';
 import { acquireLock } from '../src/core/lock.js';
 import { dataPaths } from '../src/core/ownerHash.js';
 import { childEnv, scrubbedRunner, type ProcessOptions } from '../src/core/process.js';
-import { EXIT_HALTED, runUntilStopped, StartupError, startOrchestrator, type RunningOrchestrator } from '../src/orchestrator.js';
+import { redactText } from '../src/logging/redact.js';
+import {
+  EXIT_HALTED,
+  runUntilStopped,
+  secretRefs,
+  StartupError,
+  startOrchestrator,
+  type RunningOrchestrator,
+} from '../src/orchestrator.js';
 import { openDatabase } from '../src/storage/db.js';
 import { Inbox } from '../src/storage/inbox.js';
 import { silentLogger, validRawConfig, workItem } from './helpers/fixtures.js';
@@ -26,8 +34,8 @@ function track(db: DatabaseSync): DatabaseSync {
   return db;
 }
 
-function json(body: unknown): Response {
-  return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 }
 
 function setup(mutate: (raw: any) => void) {
@@ -50,7 +58,7 @@ function setup(mutate: (raw: any) => void) {
   };
   const deps = {
     logger: silentLogger(),
-    secrets: { resolve: async () => 'pat-value-123456' },
+    secrets: { resolve: async (_ref: string): Promise<string> => 'pat-value-123456' },
     fetchFn: (async () => {
       throw new Error('no network in this test');
     }) as typeof fetch,
@@ -162,6 +170,163 @@ describe('startOrchestrator', () => {
     expect(deps.logger.lines.find((l) => l.event === 'inbox.claims-released')).toMatchObject({ data: { count: 1 } });
     const again = new Inbox(track(openDatabase(paths.stateDb)));
     expect(again.claimNext()?.sourceId).toBe('5');
+  });
+});
+
+describe('heartbeat wiring', () => {
+  const HB_TOKEN = 'github_pat_heartbeat_0123456789';
+  const GITHUB = 'https://api.github.com/';
+
+  /** Starts with a heartbeat; `github` answers every request to api.github.com. */
+  function setupWithHeartbeat(github: (url: string, init?: RequestInit) => Promise<Response>) {
+    const ctx = setup((raw) => {
+      raw.heartbeat = {
+        enabled: true,
+        repo: 'example-org/status-repo',
+        intervalSeconds: 60,
+        auth: { secretRef: 'env:TA_HB_TOKEN', expiresAt: '2099-01-01' },
+      };
+    });
+    const { config } = ctx;
+    const fields = Object.values(config.workItems.fields).map((referenceName) => ({ referenceName }));
+    const resolved: string[] = [];
+    ctx.deps.secrets = {
+      resolve: async (ref: string) => {
+        resolved.push(ref);
+        return ref === 'env:TA_HB_TOKEN' ? HB_TOKEN : 'pat-value-123456';
+      },
+    };
+    const redacted: string[] = [];
+    ctx.deps.logger.redact = (secret: string) => void redacted.push(secret);
+    ctx.deps.fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith(GITHUB)) return github(url, init);
+      if (url.endsWith('/_apis/connectionData')) {
+        return json({ authenticatedUser: { properties: { Account: { $value: config.owner.email } } } });
+      }
+      if (url.includes('/_apis/wit/fields')) return json({ value: fields });
+      return json({ workItems: [] });
+    }) as typeof fetch;
+    ctx.deps.run = async () => ({ code: 0, stdout: config.owner.githubAccount, stderr: '' });
+    return { ...ctx, resolved, redacted, deps: { ...ctx.deps, heartbeatStopTimeoutMs: 200 } };
+  }
+
+  /** Records every PUT payload; the repo GET reports its visibility, file GETs answer 404 (no file yet). */
+  function recordingGitHub({ isPrivate = true } = {}) {
+    const states: string[] = [];
+    const handler = async (url: string, init?: RequestInit) => {
+      if (url === `${GITHUB}repos/example-org/status-repo`) return json({ private: isPrivate });
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body));
+        states.push(JSON.parse(Buffer.from(body.content, 'base64').toString('utf8')).state);
+        return json({ content: {} });
+      }
+      return json({ message: 'Not Found' }, 404);
+    };
+    return { states, handler };
+  }
+
+  it('scrubs the heartbeat secret from children and registers the token with both redactors', async () => {
+    const gh = recordingGitHub();
+    const { config, baseDir, deps, resolved, redacted } = setupWithHeartbeat(gh.handler);
+    expect(secretRefs(config)).toContain('env:TA_HB_TOKEN');
+    const orchestrator = await startOrchestrator(config, baseDir, deps);
+    expect(resolved).toContain('env:TA_HB_TOKEN');
+    expect(redacted).toContain(HB_TOKEN);
+    expect(redactText(`token ${HB_TOKEN}`)).toBe('token [redacted]');
+    await orchestrator.stop();
+  });
+
+  it('publishes running after the poller starts and stopped on stop(), then frees the lock', async () => {
+    const gh = recordingGitHub();
+    const { config, baseDir, deps, paths, opened } = setupWithHeartbeat(gh.handler);
+    const orchestrator = await startOrchestrator(config, baseDir, deps);
+    await vi.waitFor(() => expect(gh.states).toEqual(['running']));
+    const events = deps.logger.lines.map((l) => l.event);
+    expect(events.indexOf('heartbeat.started')).toBeGreaterThan(events.indexOf('orchestrator.started'));
+    await orchestrator.stop();
+    expect(gh.states).toEqual(['running', 'stopped']);
+    expect(opened[0]!.closed).toBe(true);
+    acquireLock(paths.lockFile)();
+  });
+
+  it.each([
+    ['hangs', () => new Promise<Response>(() => {})],
+    ['throws', async () => Promise.reject(new Error('network down'))],
+  ])('stop() still closes the database and frees the lock when the final publish %s', async (_label, failing) => {
+    let fail = false;
+    const gh = recordingGitHub();
+    const { config, baseDir, deps, paths, opened } = setupWithHeartbeat((url, init) => (fail ? failing() : gh.handler(url, init)));
+    const orchestrator = await startOrchestrator(config, baseDir, deps);
+    await vi.waitFor(() => expect(gh.states).toEqual(['running']));
+    fail = true;
+    await orchestrator.stop();
+    expect(opened[0]!.closed).toBe(true);
+    expect(deps.logger.lines.filter((l) => l.event === 'orchestrator.stopped')).toHaveLength(1);
+    acquireLock(paths.lockFile)();
+  });
+
+  it('a failing heartbeat never stops the orchestrator', async () => {
+    const { config, baseDir, deps, paths } = setupWithHeartbeat(async () => new Response('', { status: 401 }));
+    const orchestrator = await startOrchestrator(config, baseDir, deps);
+    await vi.waitFor(() =>
+      expect(deps.logger.lines.find((l) => l.event === 'heartbeat.failed')).toMatchObject({ level: 'warn', data: { errorKind: 'auth' } }),
+    );
+    expect(() => acquireLock(paths.lockFile)).toThrow(/already running/); // still running
+    await orchestrator.stop();
+    acquireLock(paths.lockFile)();
+  });
+
+  it('publishes halted with the reason when the PAT expires while running, and stop() keeps it', async () => {
+    vi.useFakeTimers({ now: new Date('2026-01-05T10:00:00Z'), toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      const gh = recordingGitHub();
+      const ctx = setupWithHeartbeat(gh.handler);
+      const config = { ...ctx.config, workItems: { ...ctx.config.workItems, auth: { ...ctx.config.workItems.auth, expiresAt: '2026-01-06' } } };
+      const orchestrator = await startOrchestrator(config, ctx.baseDir, ctx.deps);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(gh.states).toEqual(['running']);
+      vi.setSystemTime(new Date('2026-01-06T00:00:00Z')); // the expiry day: the next poll tick halts
+      await vi.advanceTimersByTimeAsync(config.polling.intervalSeconds * 1000);
+      expect(await orchestrator.halted).toBe('pat-expired');
+      await vi.advanceTimersByTimeAsync(0);
+      await orchestrator.stop();
+      expect(gh.states.slice(-1)).toEqual(['halted']);
+      expect(gh.states).not.toContain('stopped');
+      acquireLock(ctx.paths.lockFile)();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('never publishes to a public status repo: logs heartbeat.repo-public and keeps running', async () => {
+    const gh = recordingGitHub({ isPrivate: false });
+    const { config, baseDir, deps, paths } = setupWithHeartbeat(gh.handler);
+    const orchestrator = await startOrchestrator(config, baseDir, deps);
+    await vi.waitFor(() =>
+      expect(deps.logger.lines.find((l) => l.event === 'heartbeat.repo-public')).toMatchObject({ level: 'error' }),
+    );
+    expect(() => acquireLock(paths.lockFile)).toThrow(/already running/); // startup was not failed
+    await orchestrator.stop();
+    expect(gh.states).toEqual([]); // zero PUTs, not even 'stopped'
+    acquireLock(paths.lockFile)();
+  });
+
+  it('lists the heartbeat secret ref only while the heartbeat is enabled', () => {
+    const { config } = setupWithHeartbeat(async () => json({}));
+    expect(secretRefs(config)).toContain('env:TA_HB_TOKEN');
+    const disabled = { ...config, heartbeat: { ...config.heartbeat!, enabled: false } } as typeof config;
+    expect(secretRefs(disabled)).not.toContain('env:TA_HB_TOKEN');
+  });
+
+  it('runs nothing when disabled', async () => {
+    const calls: string[] = [];
+    const { config, baseDir, deps } = setupWithHeartbeat(async (url) => (calls.push(url), json({})));
+    const disabled = { ...config, heartbeat: { enabled: false as const } };
+    const orchestrator = await startOrchestrator(disabled, baseDir, deps);
+    await orchestrator.stop();
+    expect(calls).toEqual([]);
+    expect(deps.logger.lines.some((l) => l.event.startsWith('heartbeat.'))).toBe(false);
   });
 });
 

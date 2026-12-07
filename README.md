@@ -13,6 +13,7 @@ An always-on agent built on Claude Code that works the tickets assigned to one d
 - Node.js 22.13 or later (uses the built-in `node:sqlite`)
 - `gh` CLI, logged in as the owner (`gh auth login`)
 - An Azure DevOps PAT with **Work Items: Read** (see [DevOps authentication](docs/design.md#devops-authentication))
+- Optional, for the [heartbeat](docs/design.md#heartbeat): a private GitHub repo for status files and a fine-grained GitHub PAT limited to it (**Contents: Read and write**, **Metadata: Read**)
 
 ## Setup
 
@@ -28,6 +29,13 @@ Store the PAT:
 
 - **Windows (runner):** keep `"secretRef": "dpapi:azdo"` and run `node dist/main.js secret set azdo`. The value is encrypted with DPAPI for your Windows user under `data/<owner-hash>/secrets/`.
 - **macOS (development):** set `"secretRef": "env:AZDO_PAT"` and `export AZDO_PAT=...`.
+
+Optional heartbeat, so you can check from another machine that the runner is alive: set `heartbeat.enabled` to `true`, `heartbeat.repo` to the private status repo and `heartbeat.auth.expiresAt` to the token's expiry date, then store the token:
+
+- **Windows (runner):** keep `"secretRef": "dpapi:heartbeat"` and run `node dist/main.js secret set heartbeat`.
+- **macOS (development):** set `"secretRef": "env:HEARTBEAT_TOKEN"` and `export HEARTBEAT_TOKEN=...`.
+
+`check` then confirms the token can read the repo and that the repo is private, without writing anything. The running orchestrator checks privacy again before its first publish and never writes to a public repo.
 
 ## Run
 
@@ -49,6 +57,14 @@ powershell -ExecutionPolicy Bypass -File scripts\unregister-task.ps1    # remove
 ```
 
 The task runs `node dist\main.js start` as your own user, never elevated. The orchestrator enforces `schedule.runWindow` itself. If it stops by itself (the PAT expired while running) it exits with code 2, so Task Scheduler's restart-on-failure applies; a restart with the expired PAT fails the startup check at once, and the task's bounded restart count ends the retries.
+
+From another machine, read the heartbeat with your own `gh` (read only); it exits 0 running, 1 stale, 2 halted or stopped, 3 unreadable:
+
+```sh
+node scripts/heartbeat-status.mjs --repo <owner>/<status-repo> --path status/<owner-hash>.json
+```
+
+The default path uses the same `<owner-hash>` as the `data/` directory on the runner.
 
 Disable sleep and hibernation on the runner while the run window is active: a sleeping host stops polling and kills runs.
 

@@ -8,7 +8,10 @@ import { dataPaths } from './core/ownerHash.js';
 import { runProcess } from './core/process.js';
 import { createJsonlLogger } from './logging/logger.js';
 import { redactText } from './logging/redact.js';
-import { buildAdapters, createSecretStore, EXIT_HALTED, preflight, runUntilStopped, startOrchestrator } from './orchestrator.js';
+import type { Config } from './config/schema.js';
+import { heartbeatTarget } from './core/heartbeat.js';
+import { patExpiryStatus } from './core/patExpiry.js';
+import { type Adapters, buildAdapters, createSecretStore, EXIT_HALTED, preflight, runUntilStopped, startOrchestrator } from './orchestrator.js';
 import { DpapiSecretBackend } from './secrets/dpapi.js';
 import { SECRET_NAME } from './secrets/secretStore.js';
 
@@ -19,7 +22,8 @@ const USAGE = `Usage: ticket-agent <command> [--config <path>]
 
 Commands:
   start               Run the orchestrator (startup checks, then poll until stopped)
-  check               Run the startup checks and list current new assignments, without writing anything
+  check               Run the startup checks, list current new assignments and, when the heartbeat is
+                      enabled, check that its token can read the status repo; writes nothing
   secret set <name>   Store a secret for "dpapi:<name>" refs (Windows only); reads the value from a hidden prompt or stdin
 
 Options:
@@ -74,7 +78,36 @@ async function check(configPath: string): Promise<number> {
   const items = await adapters.workItems.findNewAssignments();
   process.stdout.write(`Checks passed. ${items.length} new assignment(s) for the owner right now:\n`);
   for (const i of items) process.stdout.write(`  #${i.id} [${i.type}] ${i.title}\n`);
-  return 0;
+  return (await checkHeartbeat(config, adapters)) ? 0 : 1;
+}
+
+/** Read-only: never publishes. True when the heartbeat is disabled or its token can read a private status repo. */
+async function checkHeartbeat(config: Config, adapters: Adapters): Promise<boolean> {
+  const target = heartbeatTarget(config);
+  if (!target || !adapters.statusPublisher) {
+    process.stdout.write('Heartbeat: disabled.\n');
+    return true;
+  }
+  const expiry = patExpiryStatus(target.auth.expiresAt, config.auth.expiryWarnDays, new Date());
+  if (expiry.status === 'expired') {
+    process.stdout.write(`Heartbeat: failed. Its token expired (heartbeat.auth.expiresAt = ${target.auth.expiresAt}).\n`);
+    return false;
+  }
+  try {
+    const access = await adapters.statusPublisher.checkAccess();
+    if (!access.private) {
+      process.stdout.write(`Heartbeat: failed. ${target.repo} is public; the status repo must be private.\n`);
+      return false;
+    }
+  } catch (err) {
+    const kind = (err as { kind?: unknown }).kind;
+    const message = redactText(err instanceof Error ? err.message : String(err));
+    process.stdout.write(`Heartbeat: failed${typeof kind === 'string' ? ` (${kind})` : ''}. ${message}\n`);
+    return false;
+  }
+  const warning = expiry.status === 'expiring' ? ` Its token expires in ${expiry.daysLeft} day(s).` : '';
+  process.stdout.write(`Heartbeat: ok. The token can read ${target.repo}; status file ${target.path}.${warning}\n`);
+  return true;
 }
 
 async function setSecret(configPath: string, name: string): Promise<number> {

@@ -5,8 +5,11 @@ import { patExpiryStatus } from './patExpiry.js';
 import { isAuthFailure, type WorkItemReader } from './ports.js';
 import { isInsideRunWindow, type RunWindow } from './runWindow.js';
 
+/** Every reason the loop can stop by itself. Also the allowlist for the heartbeat's published `reason`. */
+export const POLLER_HALT_REASONS = ['pat-expired'] as const;
+
 /** Why the loop stopped by itself. */
-export type PollerHaltReason = 'pat-expired';
+export type PollerHaltReason = (typeof POLLER_HALT_REASONS)[number];
 
 export interface PollResult {
   skipped: boolean;
@@ -24,6 +27,18 @@ export interface PollerDeps {
   /** PAT expiry to re-check while running. Omit to skip the check. */
   patExpiry?: { expiresAt: string; warnDays: number };
   now?: () => Date;
+}
+
+/** Read-only view of the loop, for the heartbeat. */
+export interface PollerSnapshot {
+  /** ISO 8601 time of the last query to the tracker (skipped polls do not count); null before the first. */
+  lastPollAt: string | null;
+  /** Whether the tracker answered that query; local inbox errors do not count. Null before the first. */
+  lastPollOk: boolean | null;
+  consecutiveAuthFailures: number;
+  insideRunWindow: boolean;
+  /** Days until the PAT expiry date; null when no expiry is configured. */
+  patExpiresInDays: number | null;
 }
 
 /** Longest wait between polls while the tracker keeps refusing the credential. */
@@ -51,6 +66,8 @@ export class AssignmentPoller {
   /** Bumped by every start(); a tick from an older start never reschedules. */
   private generation = 0;
   private authFailures = 0;
+  private lastPollAt: string | null = null;
+  private lastPollOk: boolean | null = null;
   private lastExpiryWarningAt = Number.NEGATIVE_INFINITY;
   private readonly now: () => Date;
   private signalHalted!: (reason: PollerHaltReason) => void;
@@ -72,7 +89,16 @@ export class AssignmentPoller {
       logger.debug('poll.skipped', { reason: 'outside-run-window' });
       return { skipped: true, found: 0, added: [] };
     }
-    const items = await reader.findNewAssignments();
+    const startedAt = this.now();
+    let items: Awaited<ReturnType<typeof reader.findNewAssignments>>;
+    try {
+      items = await reader.findNewAssignments();
+    } catch (err) {
+      this.recordPoll(startedAt, false);
+      throw err;
+    }
+    // Stamped here, before the inbox writes: lastPollOk is about the tracker, not the local database.
+    this.recordPoll(startedAt, true);
     const added: number[] = [];
     for (const item of items) {
       if (inbox.recordNewAssignment(item)) {
@@ -82,6 +108,18 @@ export class AssignmentPoller {
     }
     logger.debug('poll.done', { found: items.length, added: added.length });
     return { skipped: false, found: items.length, added };
+  }
+
+  snapshot(): PollerSnapshot {
+    const now = this.now();
+    const { patExpiry, runWindow, timezone } = this.deps;
+    return {
+      lastPollAt: this.lastPollAt,
+      lastPollOk: this.lastPollOk,
+      consecutiveAuthFailures: this.authFailures,
+      insideRunWindow: isInsideRunWindow(runWindow, now, timezone),
+      patExpiresInDays: patExpiry ? patExpiryStatus(patExpiry.expiresAt, patExpiry.warnDays, now).daysLeft : null,
+    };
   }
 
   /** True while the loop is scheduled or running. False after stop() or after it halted on an expired PAT. */
@@ -157,6 +195,11 @@ export class AssignmentPoller {
       });
       return backoffMs;
     }
+  }
+
+  private recordPoll(at: Date, ok: boolean): void {
+    this.lastPollAt = at.toISOString();
+    this.lastPollOk = ok;
   }
 
   /** False when the PAT has expired: polling stops. Warns at most once a day while expiring. */
