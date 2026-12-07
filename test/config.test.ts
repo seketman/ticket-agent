@@ -117,6 +117,24 @@ describe('config validation', () => {
     if (ok) expect(parseConfig(raw).workItems.organizationUrl).toBe(url);
     else expect(problemsOf(raw).some((p) => p.startsWith('workItems.organizationUrl:'))).toBe(true);
   });
+
+  it.each([
+    ['example-dev', true],
+    ['a', true],
+    ['example_shortcode', true], // Enterprise Managed User: <handle>_<shortcode>
+    ['example-dev_ACME1', true],
+    ['-example', false],
+    ['example_', false],
+    ['_example', false],
+    ['example_a_b', false],
+    ['example dev', false],
+    ['example@dev', false],
+  ])('githubAccount %s accepted = %s', (login, ok) => {
+    const raw = validRawConfig();
+    raw.owner.githubAccount = login;
+    if (ok) expect(parseConfig(raw).owner.githubAccount).toBe(login);
+    else expect(problemsOf(raw).some((p) => p.startsWith('owner.githubAccount:'))).toBe(true);
+  });
 });
 
 describe('heartbeat config', () => {

@@ -123,7 +123,8 @@ export const configSchema = z
     timezone: ianaTimezone,
     owner: z.object({
       email: z.email(),
-      githubAccount: z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/, 'not a valid GitHub login'),
+      // A personal login, or an Enterprise Managed User login: "<handle>_<shortcode>".
+      githubAccount: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:_[A-Za-z0-9]+)?$/, 'not a valid GitHub login'),
     }),
     language: z.object({
       work: z.string().min(1),
