@@ -71,7 +71,7 @@
     ],
     "smoke": {
       "baseUrl": "https://localhost:<port>",
-      "screenshotDirs": ["<absolute dir where the Chrome extension saves screenshots>"]
+      "screenshotDirs": ["<absolute temp dir>\\claude-chrome-screenshots-*"]
     }
   },
   "stack": {

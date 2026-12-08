@@ -1,10 +1,10 @@
-import { closeSync, copyFileSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { Analysis } from './analyze.js';
 import { ticketForPrompt } from './analyze.js';
 import type { ClaudeRunRequest } from './claude.js';
-import { isInside } from './pathUtil.js';
+import { isInside, segmentMatcher, splitDirPattern } from './pathUtil.js';
 import type { AppOutput, AppStopReport, WorkItemDetail } from './ports.js';
 import type { ReviewRecord } from '../storage/ticketStore.js';
 import { redactText } from '../logging/redact.js';
@@ -279,7 +279,7 @@ export function smokeRequest(prompt: string, opts: { cwd: string; branch: string
 export const SCREENSHOT_MAX_BYTES = 5 * 1024 * 1024;
 export const SCREENSHOT_MAX_COUNT = 20;
 
-export type ScreenshotSkip = 'outside-allowed-dirs' | 'missing' | 'not-an-image' | 'too-large' | 'too-many' | 'older-than-run';
+export type ScreenshotSkip = 'outside-allowed-dirs' | 'missing' | 'not-an-image' | 'hardlinked' | 'too-large' | 'too-many' | 'older-than-run';
 
 /** Bytes read to recognize an image (the PNG signature is the longest). */
 const SIGNATURE_BYTES = 8;
@@ -300,11 +300,16 @@ export interface CopiedScreenshots {
 /**
  * Copies the screenshots a smoke run listed into `dest`, treating every path
  * as untrusted: only an absolute path whose real path (symlinks resolved)
- * lies inside one of `allowedDirs`, that is a regular file (not a symlink),
+ * lies inside one of `allowedDirs` (for an entry whose last segment holds
+ * `*`: directly in a real, non-symlink directory that is a direct child of
+ * the entry's real parent and whose name matches; case-insensitive on
+ * Windows only), that is a regular file (not a symlink, not hardlinked),
  * was last modified at or after `notBeforeMs` (the run's start: an older
  * image in the dir is not this run's, and copying it would carry it into the
  * artifacts and the email), starts with a PNG, JPEG or GIF signature, is at
- * most SCREENSHOT_MAX_BYTES, and only the first SCREENSHOT_MAX_COUNT. Copies get fresh names; the
+ * most SCREENSHOT_MAX_BYTES, and only the first SCREENSHOT_MAX_COUNT. The file is opened once
+ * (no symlink followed where the platform allows) and checked, read and copied
+ * through that descriptor, so it cannot be swapped in between. Copies get fresh names; the
  * originals are left alone. Never throws for a bad path: it is skipped.
  */
 export function copyScreenshots(
@@ -323,7 +328,30 @@ export function copyScreenshots(
       return null;
     }
   };
-  const allowed = allowedDirs.map(real).filter((d): d is string => d !== null);
+  const plain = allowedDirs.filter((d) => !splitDirPattern(d)).map(real).filter((d): d is string => d !== null);
+  const caseInsensitive = process.platform === 'win32';
+  const norm = (s: string) => (caseInsensitive ? s.toLowerCase() : s);
+  // Wildcard entries: resolved at each call, so a session directory created after startup matches.
+  const patterns = allowedDirs
+    .map((d) => splitDirPattern(d))
+    .filter((s): s is { parent: string; name: string } => s !== null)
+    .map((s) => ({ parent: real(s.parent), match: segmentMatcher(s.name, caseInsensitive) }))
+    .filter((s): s is { parent: string; match: RegExp } => s.parent !== null);
+  const isDir = (d: string) => {
+    try {
+      const st = lstatSync(d);
+      return st.isDirectory() && !st.isSymbolicLink();
+    } catch {
+      return false;
+    }
+  };
+  /** A file directly in a matching session directory: real dir, direct child of the real parent, not a link (as given either). */
+  const inPatternDir = (resolved: string, given: string) => {
+    const dir = path.dirname(resolved);
+    return patterns.some(
+      (s) => norm(path.dirname(dir)) === norm(s.parent) && s.match.test(path.basename(dir)) && isDir(dir) && isDir(path.dirname(given)),
+    );
+  };
   const out: CopiedScreenshots = { copied: [], skipped: [] };
   for (const shot of listed) {
     const from = shot.path;
@@ -343,7 +371,7 @@ export function copyScreenshots(
       continue;
     }
     const resolved = real(from);
-    if (!resolved || !allowed.some((d) => isInside(resolved, d))) {
+    if (!resolved || !(plain.some((d) => isInside(resolved, d)) || inPatternDir(resolved, from))) {
       out.skipped.push({ from, reason: 'outside-allowed-dirs' });
       continue;
     }
@@ -351,35 +379,49 @@ export function copyScreenshots(
       out.skipped.push({ from, reason: 'not-an-image' });
       continue;
     }
-    if (st.mtimeMs < notBeforeMs) {
-      out.skipped.push({ from, reason: 'older-than-run' });
-      continue;
-    }
-    if (st.size > maxBytes) {
-      out.skipped.push({ from, reason: 'too-large' });
-      continue;
-    }
-    const head = Buffer.alloc(SIGNATURE_BYTES);
-    let type: ReturnType<typeof imageType> = null;
+    // From here on one file descriptor: what is checked is what is copied (no second open by path).
+    let fd: number;
     try {
-      const fd = openSync(resolved, 'r');
-      try {
-        const n = readSync(fd, head, 0, SIGNATURE_BYTES, 0);
-        type = imageType(head.subarray(0, n));
-      } finally {
-        closeSync(fd);
-      }
+      fd = openSync(resolved, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     } catch {
       out.skipped.push({ from, reason: 'missing' });
       continue;
     }
+    let reason: ScreenshotSkip | null = null;
+    let bytes: Buffer | null = null;
+    try {
+      const fst = fstatSync(fd);
+      if (!fst.isFile()) reason = 'not-an-image';
+      else if (fst.nlink > 1) reason = 'hardlinked';
+      else if (fst.mtimeMs < notBeforeMs) reason = 'older-than-run';
+      else if (fst.size > maxBytes) reason = 'too-large';
+      else {
+        const buf = Buffer.alloc(fst.size);
+        let n = 0;
+        while (n < buf.length) {
+          const r = readSync(fd, buf, n, buf.length - n, n);
+          if (r === 0) break;
+          n += r;
+        }
+        bytes = buf.subarray(0, n);
+      }
+    } catch {
+      reason = 'missing';
+    } finally {
+      closeSync(fd);
+    }
+    if (reason || !bytes) {
+      out.skipped.push({ from, reason: reason ?? 'missing' });
+      continue;
+    }
+    const type = imageType(bytes.subarray(0, SIGNATURE_BYTES));
     if (!type) {
       out.skipped.push({ from, reason: 'not-an-image' });
       continue;
     }
     mkdirSync(dest, { recursive: true });
     const file = `shot-${String(out.copied.length + 1).padStart(2, '0')}.${type}`;
-    copyFileSync(resolved, path.join(dest, file));
+    writeFileSync(path.join(dest, file), bytes);
     out.copied.push({ from, file, criterionId: shot.criterionId, caption: shot.caption });
   }
   return out;

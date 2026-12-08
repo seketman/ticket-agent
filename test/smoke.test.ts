@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -20,6 +20,7 @@ import {
   smokeResultSchema,
   smokeVerdict,
 } from '../src/core/smoke.js';
+import { dirPatternProblem, segmentMatcher } from '../src/core/pathUtil.js';
 import { workItem } from './helpers/fixtures.js';
 
 const dirs: string[] = [];
@@ -234,6 +235,96 @@ describe('screenshot copying (paths are untrusted)', () => {
     const out = copyScreenshots([shot(path.join(allowed, 'old.png')), shot(path.join(allowed, 'new.png'))], [allowed], dest, runStart);
     expect(out.skipped).toEqual([{ from: path.join(allowed, 'old.png'), reason: 'older-than-run' }]);
     expect(out.copied.map((c) => c.from)).toEqual([path.join(allowed, 'new.png')]);
+  });
+
+  it('a wildcard entry: files directly in a matching session dir, created after the config was loaded, are copied', () => {
+    const { root, dest } = setup();
+    const temp = path.join(root, 'temp');
+    mkdirSync(temp);
+    const entry = path.join(temp, 'claude-chrome-screenshots-*');
+    const runStart = Date.now() - 60_000;
+    // The extension creates its session dir only when the run takes the first screenshot.
+    const session = path.join(temp, 'claude-chrome-screenshots-a1b2c3');
+    mkdirSync(session);
+    writeFileSync(path.join(session, 'a.png'), PNG);
+    const out = copyScreenshots([shot(path.join(session, 'a.png'))], [entry], dest, runStart);
+    expect(out.skipped).toEqual([]);
+    expect(out.copied.map((c) => c.file)).toEqual(['shot-01.png']);
+  });
+
+  it('a wildcard entry refuses a non-matching sibling, a nested subdir, a symlinked matching dir and a file older than the run', () => {
+    const { root, outside, dest } = setup();
+    const temp = path.join(root, 'temp');
+    mkdirSync(temp);
+    const entry = path.join(temp, 'claude-chrome-screenshots-*');
+    const session = path.join(temp, 'claude-chrome-screenshots-x');
+    const other = path.join(temp, 'other-x');
+    const nested = path.join(session, 'deeper');
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(other);
+    writeFileSync(path.join(other, 'a.png'), PNG);
+    writeFileSync(path.join(nested, 'b.png'), PNG);
+    writeFileSync(path.join(outside, 'c.png'), PNG);
+    writeFileSync(path.join(session, 'old.png'), PNG);
+    writeFileSync(path.join(session, 'd.png'), PNG);
+    // Matching names that are links: one out of the parent, one to the real session dir.
+    symlinkSync(outside, path.join(temp, 'claude-chrome-screenshots-out'), 'dir');
+    symlinkSync(session, path.join(temp, 'claude-chrome-screenshots-in'), 'dir');
+    const runStart = Date.now() - 60_000;
+    const before = new Date(runStart - 3_600_000);
+    utimesSync(path.join(session, 'old.png'), before, before);
+    const out = copyScreenshots(
+      [
+        path.join(other, 'a.png'),
+        path.join(nested, 'b.png'),
+        path.join(temp, 'claude-chrome-screenshots-out', 'c.png'),
+        path.join(temp, 'claude-chrome-screenshots-in', 'd.png'),
+        path.join(session, 'old.png'),
+      ].map(shot),
+      [entry],
+      dest,
+      runStart,
+    );
+    expect(out.copied).toEqual([]);
+    expect(out.skipped.map((s) => s.reason)).toEqual(['outside-allowed-dirs', 'outside-allowed-dirs', 'outside-allowed-dirs', 'outside-allowed-dirs', 'older-than-run']);
+  });
+
+  it('refuses a hardlinked file: its other name may lie outside the allowed dirs', () => {
+    const { allowed, outside, dest } = setup();
+    writeFileSync(path.join(outside, 'secret.png'), PNG);
+    linkSync(path.join(outside, 'secret.png'), path.join(allowed, 'hl.png'));
+    expect(copyScreenshots([shot(path.join(allowed, 'hl.png'))], [allowed], dest, 0).skipped).toEqual([{ from: path.join(allowed, 'hl.png'), reason: 'hardlinked' }]);
+  });
+
+  it('a wildcard entry with a trailing separator works the same', () => {
+    const { root, dest } = setup();
+    const session = path.join(root, 'temp', 'claude-chrome-screenshots-z');
+    mkdirSync(session, { recursive: true });
+    writeFileSync(path.join(session, 'a.png'), PNG);
+    const out = copyScreenshots([shot(path.join(session, 'a.png'))], [path.join(root, 'temp', 'claude-chrome-screenshots-*') + path.sep], dest, 0);
+    expect(out.copied.map((c) => c.file)).toEqual(['shot-01.png']);
+  });
+
+  it('dirPatternProblem: "/" and "\\" both split; "?" is refused only next to "*"; device paths are refused; a literal prefix is required', () => {
+    expect(dirPatternProblem('/tmp/a\\b*')).toBeNull();
+    expect(dirPatternProblem('/tmp/a*\\b/c')).toMatch(/only in the last path segment/);
+    // Windows splits on "\" too: this would become a bare "*" there.
+    expect(dirPatternProblem('/tmp/a\\*')).toMatch(/must start with a literal prefix/);
+    expect(dirPatternProblem('/tmp/shots?')).toBeNull();
+    for (const d of ['\\\\?\\C:\\Users\\u\\Temp\\shots', '\\\\.\\C:\\shots', '//?/C:/shots', '\\\\?\\C:\\Temp\\shots-*'])
+      expect(dirPatternProblem(d)).toMatch(/device paths/);
+    expect(dirPatternProblem('/tmp/shots?-*')).toMatch(/only "\*" is supported/);
+    for (const d of ['/tmp/*', '/tmp/*-x', 'C:\\Temp\\*shots']) expect(dirPatternProblem(d)).toMatch(/must start with a literal prefix/);
+  });
+
+  it('segmentMatcher: regex metacharacters are literal, "*" stays within one segment, the case flag applies', () => {
+    expect(segmentMatcher('a.(b)+-*', false).test('a.(b)+-x1')).toBe(true);
+    expect(segmentMatcher('a.(b)+-*', false).test('aX(b)+-x1')).toBe(false);
+    expect(segmentMatcher('shots-*', false).test('shots-a/b')).toBe(false);
+    expect(segmentMatcher('shots-*', false).test('shots-a\\b')).toBe(false);
+    expect(segmentMatcher('shots-*', false).test('shots-')).toBe(true);
+    expect(segmentMatcher('shots-*', false).test('SHOTS-a')).toBe(false);
+    expect(segmentMatcher('shots-*', true).test('SHOTS-a')).toBe(true);
   });
 
   it('recognizes image signatures only', () => {

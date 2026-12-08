@@ -254,6 +254,18 @@ describe('startOrchestrator', () => {
     expect(() => assertScreenshotDirs(['/home/dev/shots'], paths, 'linux')).not.toThrow();
     for (const d of ['/agent/data/x', '/agent', '/home/dev/.ssh', '/']) expect(() => assertScreenshotDirs([d], paths, 'linux')).toThrow(StartupError);
     expect(() => assertScreenshotDirs(['C:\\Agent\\Data\\shots'], { dataRoot: 'C:\\agent\\data', credentials: [] }, 'win32')).toThrow(/overlaps/);
+    // A wildcard entry covers every matching child of its parent.
+    expect(() => assertScreenshotDirs(['/home/dev/tmp/shots-*'], paths, 'linux')).not.toThrow();
+    expect(() => assertScreenshotDirs(['/agent/da*'], paths, 'linux')).toThrow(/overlaps/); // data/ is a matching child
+    expect(() => assertScreenshotDirs(['/agent/config.*'], paths, 'linux')).toThrow(/overlaps/); // the config file matches
+    expect(() => assertScreenshotDirs(['/agent/logs-*'], paths, 'linux')).not.toThrow(); // siblings that do not match
+    expect(() => assertScreenshotDirs(['/agent/data/shots-*', '/home/dev/.ssh/x-*'], { ...paths, credentials: [] }, 'linux')).toThrow(/overlaps/); // parent inside data/
+    expect(() => assertScreenshotDirs(['/home/dev/.ssh/x-*'], paths, 'linux')).toThrow(/overlaps/); // parent inside a credential dir
+    expect(() => assertScreenshotDirs(['/home/de*'], paths, 'linux')).toThrow(/overlaps/); // .ssh lies in a matching child
+    expect(() => assertScreenshotDirs(['/home/dev/x-*'], { ...paths, credentials: ['/home/dev'] }, 'linux')).toThrow(/overlaps/); // protected path is the parent
+    expect(() => assertScreenshotDirs(['/agent/da*/'], paths, 'linux')).toThrow(/overlaps/); // trailing separator
+    expect(() => assertScreenshotDirs(['/home/dev/tmp/shots-*/'], paths, 'linux')).not.toThrow();
+    expect(() => assertScreenshotDirs(['C:\\AGENT\\DA*'], { dataRoot: 'C:\\agent\\data', credentials: [] }, 'win32')).toThrow(/overlaps/); // case-insensitive on Windows
     // A symlink that leads into data/ (or a credential dir) is that path. This part touches the
     // real filesystem, so it runs with the real platform. On Windows a directory junction stands
     // in for the symlink: it needs no privilege and resolves the same way.

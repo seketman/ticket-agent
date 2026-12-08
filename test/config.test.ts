@@ -340,6 +340,17 @@ describe('M3 app config', () => {
 
   it('needs absolute screenshot dirs', () => {
     expect(problemsOf(withApp((a) => (a.smoke.screenshotDirs = ['shots'])))).toEqual([expect.stringMatching(/^app\.smoke\.screenshotDirs\.0: /)]);
+    // A "*" in the last segment only: the extension's per-session directory.
+    for (const d of ['/tmp/claude-chrome-screenshots-*', 'C:\\Users\\u\\AppData\\Local\\Temp\\claude-chrome-screenshots-*', 'C:/Temp/shots-*-x/'])
+      expect(() => parseConfig(withApp((a) => (a.smoke.screenshotDirs = [d])))).not.toThrow();
+    const wildcardProblem = (d: string) => problemsOf(withApp((a) => (a.smoke.screenshotDirs = [d]))).join('\n');
+    expect(wildcardProblem('/tmp/**')).toMatch(/"\*\*" is not supported/);
+    expect(wildcardProblem('/tmp/shots-?-*')).toMatch(/only "\*" is supported/);
+    expect(wildcardProblem('/tmp/*/shots')).toMatch(/only in the last path segment/);
+    expect(wildcardProblem('C:\\Users\\*\\Temp\\shots-*')).toMatch(/only in the last path segment/);
+    expect(wildcardProblem('tmp/shots-*')).toMatch(/must be an absolute path/);
+    expect(wildcardProblem('/tmp/*')).toMatch(/literal prefix/);
+    expect(wildcardProblem('\\\\?\\C:\\Users\\u\\Temp\\shots')).toMatch(/device paths/);
     for (const d of ['/tmp/shots', 'C:\\Users\\dev\\shots', '\\\\server\\share']) expect(() => parseConfig(withApp((a) => (a.smoke.screenshotDirs = [d])))).not.toThrow();
   });
 

@@ -12,7 +12,7 @@ import { LocalMailbox, localMailboxPaths } from './adapters/local/mailbox.js';
 import { SandboxWorkItemWriter } from './adapters/sandbox/workItemWriter.js';
 import { checkGuard, credentialPaths, guardCommand, modelEnvironment, runClaude, type ProtectedPaths, type RunGuard } from './core/claude.js';
 import { CommandAppRunner } from './adapters/app/commandAppRunner.js';
-import { isInside, safeId } from './core/pathUtil.js';
+import { isInside, safeId, segmentMatcher, splitDirPattern } from './core/pathUtil.js';
 import { AgentClone } from './adapters/git/agentClone.js';
 import { TicketWorktrees } from './adapters/git/worktrees.js';
 import { runTestCommands } from './core/testRunner.js';
@@ -400,6 +400,8 @@ export function buildWorker({
  * `app.smoke.screenshotDirs` may not overlap `data/`, the config file or a
  * credential location, compared as real paths (symlinks and junctions
  * resolved): the orchestrator copies files from them on a model's say-so.
+ * An entry with `*` in its last segment covers every matching child of its
+ * parent.
  */
 export function assertScreenshotDirs(dirs: readonly string[], paths: ProtectedPaths, plat: NodeJS.Platform = platform()): void {
   const P = plat === 'win32' ? path.win32 : path.posix;
@@ -417,7 +419,19 @@ export function assertScreenshotDirs(dirs: readonly string[], paths: ProtectedPa
   const norm = (s: string) => (plat === 'win32' ? real(s).toLowerCase() : real(s));
   const protectedList = [paths.dataRoot, ...(paths.configFile ? [paths.configFile] : []), ...(paths.credentials ?? credentialPaths(plat).map((c) => c.path))];
   for (const d of dirs) {
+    const pattern = splitDirPattern(d, P);
     for (const prot of protectedList) {
+      if (pattern) {
+        // A wildcard entry stands for every matching child of its parent: refused when the parent is
+        // (or lies in) a protected path, or a protected path lies in a matching child.
+        const parent = norm(pattern.parent);
+        const rel = P.relative(parent, norm(prot));
+        const child = rel && !rel.startsWith('..') && !P.isAbsolute(rel) ? rel.split(P.sep)[0]! : null;
+        if (isInside(parent, norm(prot), P) || (child !== null && segmentMatcher(pattern.name, plat === 'win32').test(child))) {
+          throw new StartupError(`app.smoke.screenshotDirs entry "${d}" overlaps the protected path "${prot}".`);
+        }
+        continue;
+      }
       if (isInside(norm(d), norm(prot), P) || isInside(norm(prot), norm(d), P)) {
         throw new StartupError(`app.smoke.screenshotDirs entry "${d}" overlaps the protected path "${prot}".`);
       }

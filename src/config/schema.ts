@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { BRANCH_PATTERN } from '../adapters/git/worktrees.js';
 import { SEVERITIES } from '../core/workPhases.js';
 import { DEFAULT_LOC_EXCLUDE_PATTERNS, DEFAULT_TEST_PATH_PATTERNS } from '../core/metrics.js';
+import { dirPatternProblem } from '../core/pathUtil.js';
 
 /**
  * Config schema. Unknown keys fail validation (a typo such as "sandbx" is not
@@ -254,8 +255,23 @@ const app = z
     smoke: z
       .object({
         baseUrl: loopbackUrl,
-        /** Absolute directories screenshots may be copied from (open item 31). Empty: none copied. */
-        screenshotDirs: z.array(z.string().min(1).refine(isAbsoluteAnywhere, { message: 'must be an absolute path' })).default([]),
+        /**
+         * Absolute directories screenshots may be copied from (open item 31). The
+         * last segment may hold `*` (the extension saves to a directory whose name
+         * ends in a per-session random part). Empty: none copied.
+         */
+        screenshotDirs: z
+          .array(
+            z
+              .string()
+              .min(1)
+              .refine(isAbsoluteAnywhere, { message: 'must be an absolute path' })
+              .superRefine((d, ctx) => {
+                const problem = dirPatternProblem(d);
+                if (problem) ctx.addIssue({ code: 'custom', message: problem });
+              }),
+          )
+          .default([]),
       })
       .strict(),
   })
