@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Config } from '../config/schema.js';
 import type { Logger } from '../logging/logger.js';
@@ -13,7 +14,25 @@ import type { VerifyResult, WorkSnapshot } from '../adapters/git/worktrees.js';
 import { MINUTE_MS } from './time.js';
 import { type Analysis, analysisSchema, analyzePrompt, analyzeRequest, analyzeWithAnswersPrompt, reanalyzePrompt } from './analyze.js';
 import type { ClaudeRunRequest, ClaudeRunResult } from './claude.js';
-import { blockEmail, gate1Email, reviewCleanEmail } from './gateEmail.js';
+import { blockEmail, gate1Email, smokePassedEmail } from './gateEmail.js';
+import {
+  acceptanceCriteria,
+  APP_OUTPUT_EXCERPT_CHARS,
+  boundResult,
+  boundText,
+  copyScreenshots,
+  type CopiedScreenshots,
+  CRASH_OUTPUT_CHARS,
+  describeStop,
+  type SmokeRecord,
+  type SmokeResult,
+  smokePrompt,
+  smokeRequest,
+  smokeResultSchema,
+  smokeVerdict,
+  writeSmokeArtifacts,
+} from './smoke.js';
+import { safeId } from './pathUtil.js';
 import {
   fixPrompt,
   implementPrompt,
@@ -27,8 +46,12 @@ import {
 } from './workPhases.js';
 import { escapeHtml } from './html.js';
 import { allocate, nextFreeStart } from './planner.js';
-import type {
-  ApprovalMailbox,
+import {
+  type AppOutput,
+  type AppRunner,
+  type AppSession,
+  AppStartError,
+  type ApprovalMailbox,
   IncomingReply,
   NotificationKind,
   Notifier,
@@ -62,17 +85,30 @@ export interface Worktrees {
   verify(dir: string, branch: string, baseCommit: string, trusted: WorkSnapshot, mustMoveFrom: string): Promise<VerifyResult>;
 }
 
-/** What the M2 phases (implement, review, fix) need besides the M1 dependencies. */
+/** What the work phases (M2: implement, review, fix; M3: smoke) need besides the M1 dependencies. */
 export interface WorkDeps {
   worktrees: Worktrees;
   /** Runs `stack.testCommands` in a worktree (orchestrator, not model). */
   runTests: (cwd: string) => Promise<TestRun[]>;
   /** Proves the guard hook denies before a shell run (see checkGuard in claude.ts); throws otherwise. */
   checkGuard: () => Promise<void>;
+  /** M3: the smoke phase. Absent: smoke events are logged and dropped, and tickets wait in SMOKE_TESTING. */
+  smoke?: SmokeDeps;
+}
+
+/** What the smoke phase needs (design: Smoke test (M3)). */
+export interface SmokeDeps {
+  app: AppRunner;
+  /** Environment of the app's processes: the model environment (they run model-written code). */
+  env: NodeJS.ProcessEnv;
+  /** `data/<owner-hash>/artifacts`: one folder per ticket, `smoke-<n>` per run. */
+  artifactsRoot: string;
+  /** Shutdown: stops the app's processes. */
+  signal?: AbortSignal;
 }
 
 /** The phases the workflow enqueues for itself, and the state each one runs in. */
-export const PHASE_STATES = { implement: 'IMPLEMENTING', review: 'REVIEWING', fix: 'FIXING' } as const satisfies Record<string, TicketState>;
+export const PHASE_STATES = { implement: 'IMPLEMENTING', review: 'REVIEWING', fix: 'FIXING', smoke: 'SMOKE_TESTING' } as const satisfies Record<string, TicketState>;
 export type WorkPhase = keyof typeof PHASE_STATES;
 
 /** Payload of a phase inbox event. */
@@ -102,11 +138,38 @@ export const SHELL_NEEDS_SANDBOX =
 /** The step of a block raised when reviews keep finding problems; RETRY gives the ticket a fresh budget of rounds. */
 export const REVIEW_LIMIT_STEP = 'review-limit';
 
+/** M3: the step of a block raised when smoke tests keep failing; RETRY gives the ticket a fresh budget of fix cycles. */
+export const SMOKE_LIMIT_STEP = 'smoke-limit';
+
+/** Smoke stops that need the owner: their block steps and messages (blocked at once: a retry cannot help). */
+const SMOKE_STOP_STEPS = {
+  'login-required': {
+    step: 'smoke-login',
+    message: (baseUrl: string) => `The app at ${baseUrl} asked for a login. Log in to it in the Chrome profile the agent uses, then reply RETRY.`,
+  },
+  'browser-unavailable': {
+    step: 'smoke-browser',
+    message: () => 'The browser tools were not available: open Chrome in the profile the agent uses, with the Claude extension connected, then reply RETRY.',
+  },
+} as const;
+
+/** A recorded model run: the raw result, the validated data, or why there is none. */
+type RecordedRun<T> = { result: ClaudeRunResult; data: T | null; error: string | null };
+
+/** What a smoke run left after the model run and the app stop. */
+interface SmokeRunOutcome {
+  run: RecordedRun<SmokeResult> | null;
+  runError: unknown;
+  exited: Array<{ name: string; code: number | null }>;
+  outputs: AppOutput[];
+  aborted: boolean;
+}
+
 export interface WorkflowDeps {
-  config: Pick<Config, 'sandbox' | 'timezone' | 'owner' | 'language' | 'workItems' | 'mailbox' | 'schedule' | 'stack' | 'workflow' | 'agent' | 'codeHost'>;
+  config: Pick<Config, 'sandbox' | 'timezone' | 'owner' | 'language' | 'workItems' | 'mailbox' | 'schedule' | 'stack' | 'workflow' | 'agent' | 'codeHost' | 'app'>;
   db: DatabaseSync;
   store: TicketStore;
-  inbox: Pick<Inbox, 'recordGateReply' | 'recordRetry' | 'recordPhase'>;
+  inbox: Pick<Inbox, 'recordGateReply' | 'recordRetry' | 'recordPhase' | 'hasPendingPhase'>;
   reader: WorkItemDetailReader;
   writer: WorkItemWriter;
   mailbox: ApprovalMailbox;
@@ -454,6 +517,7 @@ export class TicketWorkflow {
     if (!detail) return;
     if (payload.phase === 'implement') return this.implement(ticket, detail, work);
     if (payload.phase === 'review') return this.review(ticket, detail, work, payload);
+    if (payload.phase === 'smoke') return this.smoke(ticket, detail, work, payload);
     return this.fix(ticket, detail, work);
   }
 
@@ -626,6 +690,28 @@ export class TicketWorkflow {
    * killed blocks at once (orphan). No new commit, uncommitted changes or
    * untracked files fail the attempt like any run failure.
    */
+  /**
+   * Before any run of model-written code (a shell phase, or the smoke phase's
+   * app): the shell's isolation stops accidents, not a hostile model (design:
+   * Shell runs), so until model runs execute as a separate OS user (open item
+   * 28) these run only in sandbox mode; the guard hook must be working; and a
+   * RETRY of an isolation-type block re-syncs the clone first.
+   */
+  private async codeRunGate(ticket: TicketRow, work: WorkDeps, what: string): Promise<void> {
+    const { config, store, logger } = this.deps;
+    if (!config.sandbox) throw new PhaseError(SHELL_NEEDS_SANDBOX, 'shell-isolation', { blockNow: true });
+    try {
+      await work.checkGuard();
+    } catch (err) {
+      throw new PhaseError(`The guard hook is not working, so no ${what} starts: ${excerpt(err instanceof Error ? err.message : String(err))}`, 'guard', { blockNow: true });
+    }
+    if (store.get(ticket.id)!.work.resync) {
+      await this.syncClone();
+      store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, resync: undefined });
+      logger.info('clone.resynced-after-retry', { ticketId: ticket.id });
+    }
+  }
+
   private async shellRun(
     ticket: TicketRow,
     phase: 'implement' | 'fix',
@@ -635,20 +721,7 @@ export class TicketWorkflow {
     mustMoveFrom: string,
   ): Promise<{ head: string; removed: string[] }> {
     const { config, store, logger } = this.deps;
-    // The shell's isolation stops accidents, not a hostile model (design: Shell runs). Until model runs
-    // execute as a separate OS user (open item 28), shell phases run only in sandbox mode.
-    if (!config.sandbox) throw new PhaseError(SHELL_NEEDS_SANDBOX, 'shell-isolation', { blockNow: true });
-    try {
-      await work.checkGuard();
-    } catch (err) {
-      throw new PhaseError(`The guard hook is not working, so no shell run starts: ${excerpt(err instanceof Error ? err.message : String(err))}`, 'guard', { blockNow: true });
-    }
-    const workState = store.get(ticket.id)!.work;
-    if (workState.resync) {
-      await this.syncClone();
-      store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, resync: undefined });
-      logger.info('clone.resynced-after-retry', { ticketId: ticket.id });
-    }
+    await this.codeRunGate(ticket, work, 'shell run');
     const trusted = await this.trustedState(ticket, work, at.branch, `before the ${phase} run`);
     const req = shellRequest(prompt, {
       cwd: at.dir,
@@ -794,11 +867,11 @@ export class TicketWorkflow {
       const threshold = config.workflow.reviewBlockingSeverity;
       review = { head, findings, tests, clean: !findings.some((f) => isBlocking(f, threshold)) && tests.every((t) => t.passed) };
       // A new review: the previous fix's bookkeeping is done with.
-      state = { ...state, review, fixFrom: undefined, fixedHead: undefined };
+      state = { ...state, review, fixFrom: undefined, fixedHead: undefined, fixSource: undefined, smokeFixCycle: undefined };
       store.saveWork(ticket.id, state);
       logger.info('review.finished', { ticketId: ticket.id, head, findings: findings.length, testsPassed: tests.every((t) => t.passed), clean: review.clean });
     }
-    if (review.clean) return this.reviewClean(ticket, detail, work, at, review);
+    if (review.clean) return this.reviewClean(ticket, at, review);
     if (ticket.reviewRounds >= config.workflow.maxReviewRounds) {
       await this.blockTicket(
         ticket.id,
@@ -817,36 +890,24 @@ export class TicketWorkflow {
   }
 
   /**
-   * A clean review ends M2's work on the ticket: the owner is told (branch,
-   * commits, review, tests), then the ticket moves to SMOKE_TESTING, where it
-   * waits until the smoke phase exists (M3). Notice first, state last: a
-   * crash in between sends it twice rather than not at all. A failed send is
-   * logged (`notify.failed`), like every notice.
+   * A clean review moves the ticket to SMOKE_TESTING and enqueues the smoke
+   * phase in the same transaction (M3). No notice: its content moves into
+   * "Smoke passed", so a ticket looping through smoke failures does not mail
+   * the owner after every clean review.
    */
-  private async reviewClean(ticket: TicketRow, detail: WorkItemDetail, work: WorkDeps, at: { dir: string; branch: string; baseCommit: string }, review: ReviewRecord): Promise<void> {
-    const { store, config, logger } = this.deps;
-    // A replay after another path moved the ticket (blocked, reassigned) must not announce it.
+  private async reviewClean(ticket: TicketRow, at: { branch: string }, review: ReviewRecord): Promise<void> {
+    const { store, logger } = this.deps;
+    // A replay after another path moved the ticket (blocked, reassigned) must not move it again.
     const current = store.get(ticket.id)?.state;
     if (current !== 'REVIEWING') {
       logger.debug('workflow.skip', { ticketId: ticket.id, state: current, event: 'review-clean' });
       return;
     }
-    const commits = await this.gitStep(() => work.worktrees.log(at.dir, at.baseCommit), 'review');
-    const mail = reviewCleanEmail({
-      subjectPrefix: config.mailbox.subjectPrefix,
-      ticket: { id: ticket.id, title: detail.title, url: detail.url },
-      branch: at.branch,
-      base: `${config.codeHost.git.remote}/${config.codeHost.git.baseBranch} @ ${at.baseCommit.slice(0, 12)}`,
-      worktree: at.dir,
-      commits,
-      review,
-      rounds: ticket.reviewRounds,
-      threshold: config.workflow.reviewBlockingSeverity,
-      sandbox: config.sandbox,
+    transaction(this.deps.db, () => {
+      mustHold(store.setState(ticket.id, 'SMOKE_TESTING', 'REVIEWING'), 'Review');
+      this.enqueuePhase(ticket.id, 'smoke');
     });
-    await this.safeNotify('review-clean', mail.subject, mail.body, { ticketId: ticket.id });
-    mustHold(store.setState(ticket.id, 'SMOKE_TESTING', 'REVIEWING'), 'Review');
-    logger.info('ticket.review-clean', { ticketId: ticket.id, branch: at.branch, head: review.head, commits: commits.length });
+    logger.info('ticket.review-clean', { ticketId: ticket.id, branch: at.branch, head: review.head });
   }
 
   /** FIXING: the model fixes the review's findings and failing tests, and commits; then REVIEWING again. */
@@ -856,6 +917,8 @@ export class TicketWorkflow {
     let state: WorkState = store.get(ticket.id)!.work;
     const review = state.review;
     if (!review) throw new PhaseError('No stored review to fix.', 'fix');
+    const smoke = state.fixSource === 'smoke' ? state.smoke : undefined;
+    if (state.fixSource === 'smoke' && !smoke) throw new PhaseError('No stored smoke result to fix.', 'fix');
     if (!state.fixedHead) {
       // Where this fix starts, recorded once: a replay of an interrupted fix compares against the same commit.
       const fixFrom = state.fixFrom ?? (await this.gitStep(() => work.worktrees.head(at.dir), 'fix'));
@@ -872,6 +935,15 @@ export class TicketWorkflow {
         findings: review.findings.filter((f) => isBlocking(f, threshold)),
         failingTests: review.tests.filter((t) => !t.passed),
         fixCommits,
+        ...(smoke
+          ? {
+              smoke: {
+                cycle: state.smokeFixCycle ?? store.get(ticket.id)!.fixCycles,
+                failedCriteria: smoke.criteria.filter((c) => c.status === 'fail').map((c) => ({ id: c.id, text: c.text, evidence: c.evidence })),
+                blockingIssues: smoke.issues.filter((i) => i.blocking).map((i) => i.summary),
+              },
+            }
+          : {}),
       });
       const { head: fixedHead, removed } = await this.shellRun(ticket, 'fix', work, at, prompt, fixFrom);
       state = { ...store.get(ticket.id)!.work, fixedHead, removedUntracked: removed };
@@ -884,6 +956,359 @@ export class TicketWorkflow {
       this.enqueuePhase(ticket.id, 'review');
     });
     logger.info('ticket.fixed', { ticketId: ticket.id, round: ticket.reviewRounds, head: state.fixedHead });
+  }
+
+  // ------------------------------------------------------------- smoke (M3)
+
+  /**
+   * Startup (open item 29): every ticket waiting in SMOKE_TESTING without a
+   * pending phase event gets a smoke event: the ones M2 parked there, and any
+   * a crash left without one. Returns how many were enqueued.
+   */
+  resumeSmokeTesting(): number {
+    const { store, inbox, logger } = this.deps;
+    let n = 0;
+    for (const t of store.list()) {
+      if (t.state !== 'SMOKE_TESTING' || inbox.hasPendingPhase(t.id)) continue;
+      this.enqueuePhase(t.id, 'smoke');
+      logger.info('ticket.smoke-resumed', { ticketId: t.id });
+      n++;
+    }
+    return n;
+  }
+
+  /**
+   * SMOKE_TESTING: the app is started from the worktree, one `claude -p
+   * --chrome` run checks the acceptance criteria, the app is stopped, and the
+   * orchestrator decides: passed → SMOKE_PASSED and a notice; failed →
+   * FIXING (bounded by maxFixCycles, then BLOCKED smoke-limit). A verdict is
+   * stored with its HEAD and reused by a replay.
+   */
+  private async smoke(ticket: TicketRow, detail: WorkItemDetail, work: WorkDeps, payload: PhasePayload): Promise<void> {
+    const { store, config, logger } = this.deps;
+    const deps = work.smoke;
+    if (!deps) {
+      logger.warn('workflow.phase-unavailable', { ticketId: ticket.id, phase: 'smoke' });
+      return;
+    }
+    const at = await this.worktreeFor(ticket, detail, work);
+    const head = await this.gitStep(() => work.worktrees.head(at.dir), 'smoke');
+    const state = store.get(ticket.id)!.work;
+    const review = state.review;
+    if (!review || !review.clean || review.head !== head) {
+      // Only reviewed code is smoke-tested.
+      logger.warn('smoke.not-reviewed', { ticketId: ticket.id, head, reviewed: review?.head ?? null });
+      transaction(this.deps.db, () => {
+        mustHold(store.setState(ticket.id, 'REVIEWING', 'SMOKE_TESTING'), 'Smoke');
+        this.enqueuePhase(ticket.id, 'review');
+      });
+      return;
+    }
+    let record = state.smoke?.head === head ? state.smoke : undefined;
+    if (record) logger.info('smoke.reused', { ticketId: ticket.id, head, n: record.n, verdict: record.verdict });
+    else record = await this.runSmoke(ticket, detail, work, deps, at, head, review);
+    if (record.verdict === 'passed') return this.smokePassed(ticket, detail, work, at, review, record);
+    const fresh = store.get(ticket.id)!;
+    if (fresh.state !== 'SMOKE_TESTING') return;
+    const failed = record.criteria.filter((c) => c.status === 'fail').map((c) => c.id);
+    if (fresh.fixCycles >= config.workflow.maxFixCycles) {
+      await this.blockTicket(
+        ticket.id,
+        SMOKE_LIMIT_STEP,
+        { kind: PHASE, payload },
+        `The smoke test still fails after ${fresh.fixCycles} fix cycle(s) (workflow.maxFixCycles = ${config.workflow.maxFixCycles}). Failed criteria: ${boundText(failed.join(', ')) || 'none'}; blocking issues: ${boundText(record.issues.filter((i) => i.blocking).map((i) => i.summary).join(' | ')) || 'none'}. Artifacts: ${record.artifactsDir}. Reply RETRY to allow another ${config.workflow.maxFixCycles} cycle(s).`,
+      );
+      return;
+    }
+    transaction(this.deps.db, () => {
+      mustHold(store.setState(ticket.id, 'FIXING', 'SMOKE_TESTING'), 'Smoke');
+      store.addFixCycle(ticket.id);
+      store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, fixSource: 'smoke', smokeFixCycle: fresh.fixCycles + 1, fixFrom: undefined, fixedHead: undefined });
+      this.enqueuePhase(ticket.id, 'fix');
+    });
+    logger.info('ticket.smoke-failed', { ticketId: ticket.id, cycle: fresh.fixCycles + 1, failed });
+  }
+
+  /**
+   * One smoke run: the code-run gate, the trusted-state check, app start, the
+   * model run, app stop (always), isolation check, then the verdict. Stops,
+   * an unverified run and app failures throw PhaseError (not stored, so a
+   * RETRY runs again); passed and failed verdicts are stored with the HEAD
+   * and returned.
+   */
+  private async runSmoke(
+    ticket: TicketRow,
+    detail: WorkItemDetail,
+    work: WorkDeps,
+    deps: SmokeDeps,
+    at: { dir: string; branch: string; baseCommit: string },
+    head: string,
+    review: ReviewRecord,
+  ): Promise<SmokeRecord> {
+    const { store, logger } = this.deps;
+    // The setup and start commands run model-written code: gated like a shell run.
+    await this.codeRunGate(ticket, work, 'app start');
+    const n = (store.get(ticket.id)!.work.smokeRuns ?? 0) + 1;
+    store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, smokeRuns: n });
+    const dir = path.join(deps.artifactsRoot, safeId(ticket.id), `smoke-${n}`);
+    // Wall clock (file mtimes are), floored to the second for file systems that store whole seconds.
+    const startedAtMs = Math.floor(Date.now() / 1000) * 1000;
+    const trusted = await this.trustedState(ticket, work, at.branch, 'before the app starts');
+    logger.info('smoke.started', { ticketId: ticket.id, head, n });
+    const session = await this.startApp(ticket, work, deps, at, head, n, dir, trusted);
+    const outcome = await this.runModelWithApp(ticket, detail, work, deps, session, at, head, n, review);
+    await this.stopAndVerify(ticket, work, deps, session, at, head, n, dir, trusted, outcome);
+    return this.recordFromRun(ticket, detail, outcome, head, n, dir, startedAtMs);
+  }
+
+  /** Writes a run's artifacts; a failure is logged, never fatal. */
+  private writeArtifacts(ticketId: string, dir: string, result: unknown, outputs: AppOutput[], shots: CopiedScreenshots | null): void {
+    try {
+      writeSmokeArtifacts(dir, { result, outputs, screenshots: shots });
+    } catch (err) {
+      this.deps.logger.warn('smoke.artifacts-failed', { ticketId, ...errorFields(err) });
+    }
+  }
+
+  /**
+   * Starts the app, recording each pid in `work.app` as soon as it exists. A
+   * failed start (already stopped by the runner) is checked like a finished
+   * run, unless nothing ran (a busy port), and becomes PhaseError(step).
+   */
+  private async startApp(
+    ticket: TicketRow,
+    work: WorkDeps,
+    deps: SmokeDeps,
+    at: { dir: string; branch: string },
+    head: string,
+    n: number,
+    dir: string,
+    trusted: WorkSnapshot,
+  ): Promise<AppSession> {
+    const { store, logger } = this.deps;
+    const leftovers = store.get(ticket.id)!.work.app ?? [];
+    if (leftovers.length) logger.warn('app.leftover-suspected', { ticketId: ticket.id, processes: leftovers });
+    try {
+      return await deps.app.start(at.dir, {
+        env: deps.env,
+        ...(deps.signal ? { signal: deps.signal } : {}),
+        onSpawn: (proc) => {
+          const w = store.get(ticket.id)!.work;
+          store.saveWork(ticket.id, { ...w, app: [...(w.app ?? []), proc] });
+        },
+      });
+    } catch (err) {
+      const startError = err instanceof AppStartError ? err : null;
+      const raw = err instanceof Error ? err.message : String(err);
+      this.writeArtifacts(ticket.id, dir, { head, n, error: excerpt(raw, APP_OUTPUT_EXCERPT_CHARS) }, startError?.output ?? [], null);
+      // Stopped and verified by the runner (anything but app-orphan; a busy port started nothing): forget the pids first.
+      if (startError?.step !== 'app-orphan' && startError?.step !== 'app-port-busy') this.clearAppProcesses(ticket.id);
+      // The setup or start ran model-written code: the clone is checked even when it failed.
+      if (startError?.step !== 'app-port-busy') await this.afterApp(ticket, work, at, head, trusted, () => deps.signal?.aborted === true);
+      if (deps.signal?.aborted) throw new PhaseError('The app start was aborted (shutdown).', 'smoke');
+      if (!startError) throw new PhaseError(`Could not start the app: ${excerpt(raw)}`, 'app-start');
+      let message = startError.message;
+      if (startError.step === 'app-port-busy' && leftovers.length) {
+        message += ` The agent's own app processes from an interrupted run may still be running (${leftovers.map((p) => `${p.name} pid ${p.pid}`).join(', ')}): end them, then reply RETRY.`;
+      }
+      throw new PhaseError(excerpt(message, APP_OUTPUT_EXCERPT_CHARS), startError.step, { blockNow: startError.step === 'app-orphan' });
+    }
+  }
+
+  /** The smoke model run against the running app, then which app processes exited meanwhile. Never throws: an error is returned. */
+  private async runModelWithApp(
+    ticket: TicketRow,
+    detail: WorkItemDetail,
+    work: WorkDeps,
+    deps: SmokeDeps,
+    session: AppSession,
+    at: { dir: string; branch: string; baseCommit: string },
+    head: string,
+    n: number,
+    review: ReviewRecord,
+  ): Promise<SmokeRunOutcome> {
+    const { config, logger } = this.deps;
+    let run: RecordedRun<SmokeResult> | null = null;
+    let runError: unknown = null;
+    let exited: SmokeRunOutcome['exited'] = [];
+    try {
+      const commits = await this.gitStep(() => work.worktrees.log(at.dir, at.baseCommit), 'smoke');
+      const prompt = smokePrompt({ item: detail, analysis: analysisSchema.parse(ticket.analysis), review, commits, baseUrl: config.app.smoke.baseUrl, workLanguage: config.language.work });
+      const req = smokeRequest(prompt, {
+        cwd: at.dir,
+        branch: at.branch,
+        baseUrl: config.app.smoke.baseUrl,
+        maxTurns: config.workflow.maxTurns.smoke,
+        timeoutMs: config.agent.smokeTimeoutMinutes * MINUTE_MS,
+        model: config.agent.model,
+      });
+      run = await this.runRecorded(ticket.id, 'smoke', req, smokeResultSchema, { branch: at.branch, head, n });
+      exited = session.exited();
+      for (const e of exited) logger.error('app.exited', { ticketId: ticket.id, name: e.name, code: e.code });
+    } catch (err) {
+      runError = err;
+    }
+    return { run, runError, exited, outputs: [], aborted: deps.signal?.aborted === true || run?.result.aborted === true };
+  }
+
+  /**
+   * Stops the app (always) and checks what it and the model run left: a stop
+   * that cannot be verified blocks at once (app-orphan, pids kept); a changed
+   * clone blocks (isolation); then the run's own errors are raised.
+   */
+  private async stopAndVerify(
+    ticket: TicketRow,
+    work: WorkDeps,
+    deps: SmokeDeps,
+    session: AppSession,
+    at: { dir: string; branch: string },
+    head: string,
+    n: number,
+    dir: string,
+    trusted: WorkSnapshot,
+    outcome: SmokeRunOutcome,
+  ): Promise<void> {
+    const report = await session.stop();
+    outcome.outputs = session.output();
+    // Read again after the stop (up to ~11 s): a shutdown during it must take the aborted path below.
+    outcome.aborted = outcome.aborted || deps.signal?.aborted === true;
+    const { run, runError } = outcome;
+    let aborted = outcome.aborted;
+    if (!report.ok) {
+      this.writeArtifacts(ticket.id, dir, { head, n, error: 'the app could not be stopped', report }, outcome.outputs, null);
+      const msg = `The app could not be stopped after the smoke run (${describeStop(report)}). Model-written code may still be running: end those processes, then reply RETRY.`;
+      throw await this.blockingError(ticket, 'smoke', aborted, 'app-orphan', msg);
+    }
+    this.clearAppProcesses(ticket.id);
+    await this.afterApp(ticket, work, at, head, trusted, () => aborted || deps.signal?.aborted === true);
+    // And after the clone checks.
+    aborted = aborted || deps.signal?.aborted === true;
+    if (runError) throw runError;
+    if (run!.result.killFailed) {
+      throw await this.blockingError(ticket, 'smoke', aborted, ORPHAN_STEP, 'The smoke run\'s process could not be killed and may still be driving the browser. Make sure no model process of this ticket is still running, then reply RETRY.');
+    }
+    if (aborted) throw new PhaseError(run!.error ?? 'smoke run was aborted', 'smoke');
+    if (run!.error !== null) {
+      this.writeArtifacts(ticket.id, dir, { head, n, error: run!.error }, outcome.outputs, null);
+      throw new PhaseError(run!.error, 'smoke');
+    }
+  }
+
+  /**
+   * The verdict of a finished run: its model text bounded (boundResult),
+   * screenshots copied (only this run's), artifacts written; stopped and
+   * unverified runs block at once; passed and failed become the stored record.
+   */
+  private recordFromRun(ticket: TicketRow, detail: WorkItemDetail, outcome: SmokeRunOutcome, head: string, n: number, dir: string, startedAtMs: number): SmokeRecord {
+    const { store, config, logger } = this.deps;
+    const { exited, outputs } = outcome;
+    // The verdict reads the whole result: bounding caps the lists, and a failed criterion past the cap must still fail.
+    const verdict = smokeVerdict(outcome.run!.data!, exited.length);
+    const data = boundResult(outcome.run!.data!);
+    if (data.passed !== (verdict === 'passed')) logger.warn('smoke.verdict-mismatch', { ticketId: ticket.id, model: data.passed, verdict });
+    const shots = copyScreenshots(data.screenshots, config.app.smoke.screenshotDirs, dir, startedAtMs);
+    for (const c of shots.copied) logger.info('smoke.screenshot-copied', { ticketId: ticket.id, file: c.file });
+    for (const k of shots.skipped) logger.warn('smoke.screenshot-skipped', { ticketId: ticket.id, reason: k.reason });
+    const crashed = exited.map((e) => ({
+      summary: `The app process "${e.name}" exited (code ${e.code}) during the smoke test: ${excerpt(outputs.find((o) => o.kind === 'start' && o.name === e.name)?.tail ?? '', CRASH_OUTPUT_CHARS)}`,
+      blocking: true,
+      criterionId: null,
+    }));
+    const counts = { pass: 0, fail: 0, notVerified: 0 };
+    for (const c of data.criteria) {
+      if (c.status === 'pass') counts.pass++;
+      else if (c.status === 'fail') counts.fail++;
+      else counts.notVerified++;
+    }
+    this.writeArtifacts(ticket.id, dir, { head, n, verdict, result: data, appExited: exited }, outputs, shots);
+    logger.info('smoke.finished', { ticketId: ticket.id, head, n, verdict, ...counts, stopped: data.stopped, screenshots: shots.copied.length });
+    if (verdict === 'stopped') {
+      const stop = SMOKE_STOP_STEPS[data.stopped!];
+      throw new PhaseError(stop.message(config.app.smoke.baseUrl), stop.step, { blockNow: true });
+    }
+    if (verdict === 'unverified') {
+      const why = data.criteria.map((c) => `${c.id}: ${c.evidence}`).join(' | ');
+      throw new PhaseError(
+        excerpt(`The smoke test could not verify any criterion (${why || 'no criteria returned'}). Prepare what is missing (e.g. data in the development database), then reply RETRY.`, APP_OUTPUT_EXCERPT_CHARS),
+        'smoke-unverified',
+        { blockNow: true },
+      );
+    }
+    const ac = acceptanceCriteria(detail);
+    const record: SmokeRecord = {
+      head,
+      n,
+      verdict,
+      criteria: data.criteria,
+      issues: [...data.issues, ...crashed],
+      screenshots: shots.copied.map((c) => ({ file: c.file, criterionId: c.criterionId, caption: c.caption })),
+      screenshotsSkipped: shots.skipped.length,
+      derived: !ac.ticket && !ac.parent,
+      artifactsDir: dir,
+    };
+    store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, smoke: record });
+    return record;
+  }
+
+  /** Forgets the app's recorded processes after a verified stop. */
+  private clearAppProcesses(ticketId: string): void {
+    const { store } = this.deps;
+    const w = store.get(ticketId)!.work;
+    if (w.app) store.saveWork(ticketId, { ...w, app: undefined });
+  }
+
+  /**
+   * After the app ran (model-written code): the clone must still match its
+   * trusted state and the ticket branch its tested HEAD, else the ticket is
+   * blocked at once (isolation). Untracked files are then removed.
+   */
+  private async afterApp(ticket: TicketRow, work: WorkDeps, at: { dir: string; branch: string }, head: string, trusted: Awaited<ReturnType<Worktrees['snapshot']>>, isAborted: () => boolean): Promise<void> {
+    let problems: string[];
+    try {
+      ({ problems } = await work.worktrees.isolation(trusted, at.branch));
+      if ((await work.worktrees.head(at.dir)) !== head) problems.push(`the ticket branch ${at.branch} moved`);
+    } catch (err) {
+      throw new PhaseError(`Could not read the clone's state after the app ran: ${excerpt(err instanceof Error ? err.message : String(err))}`, 'smoke');
+    }
+    if (problems.length) {
+      this.deps.logger.error('worktree.isolation-violated', { ticketId: ticket.id, when: 'after the app ran', problems });
+      // Read when blocking: a shutdown may have come during the git reads.
+      throw await this.blockingError(ticket, 'smoke', isAborted(), ISOLATION_STEP, `The app changed things outside the worktree: ${problems.join('; ')}. ${INSPECT_CLONE}`);
+    }
+    await this.removeUntracked(ticket, work, at.dir, 'the app', 'smoke');
+  }
+
+  /**
+   * A passed smoke ends M3's work on the ticket: the owner is told (criteria
+   * with evidence, screenshots, review, commits), then SMOKE_TESTING →
+   * SMOKE_PASSED, where it waits for M4. Notice first, state last.
+   */
+  private async smokePassed(ticket: TicketRow, detail: WorkItemDetail, work: WorkDeps, at: { dir: string; branch: string; baseCommit: string }, review: ReviewRecord, record: SmokeRecord): Promise<void> {
+    const { store, config, logger } = this.deps;
+    const fresh = store.get(ticket.id)!;
+    if (fresh.state !== 'SMOKE_TESTING') {
+      logger.debug('workflow.skip', { ticketId: ticket.id, state: fresh.state, event: 'smoke-passed' });
+      return;
+    }
+    const commits = await this.gitStep(() => work.worktrees.log(at.dir, at.baseCommit), 'smoke');
+    const mail = smokePassedEmail({
+      subjectPrefix: config.mailbox.subjectPrefix,
+      ticket: { id: ticket.id, title: detail.title, url: detail.url },
+      branch: at.branch,
+      base: `${config.codeHost.git.remote}/${config.codeHost.git.baseBranch} @ ${at.baseCommit.slice(0, 12)}`,
+      head: record.head,
+      worktree: at.dir,
+      commits,
+      review,
+      reviewRounds: fresh.reviewRounds,
+      fixCycles: fresh.fixCycles,
+      smoke: record,
+      screenshotsSkipped: record.screenshotsSkipped,
+      sandbox: config.sandbox,
+    });
+    await this.safeNotify('smoke-passed', mail.subject, mail.body, { ticketId: ticket.id });
+    mustHold(store.setState(ticket.id, 'SMOKE_PASSED', 'SMOKE_TESTING'), 'Smoke');
+    logger.info('ticket.smoke-passed', { ticketId: ticket.id, head: record.head, n: record.n });
   }
 
   /** A git read in a phase; a failure becomes PhaseError(step). */
@@ -966,6 +1391,7 @@ export class TicketWorkflow {
     transaction(this.deps.db, () => {
       store.consumeGate(nonce, { kind: 'retry' });
       if (ticket.failedStep === REVIEW_LIMIT_STEP) store.resetReviewRounds(ticket.id);
+      if (ticket.failedStep === SMOKE_LIMIT_STEP) store.resetFixCycles(ticket.id);
       // The clone may have been tampered with or left mid-write: synced and checked again before the next shell run.
       if (ticket.failedStep && RESYNC_STEPS.has(ticket.failedStep)) store.saveWork(ticket.id, { ...ticket.work, resync: true });
       store.unblock(ticket.id);
@@ -1120,7 +1546,7 @@ export class TicketWorkflow {
     schema: z.ZodType<T>,
     extra: Record<string, unknown> = {},
     resume = false,
-  ): Promise<{ result: ClaudeRunResult; data: T | null; error: string | null }> {
+  ): Promise<RecordedRun<T>> {
     const { store, runModel, logger } = this.deps;
     const label = phase.charAt(0).toUpperCase() + phase.slice(1);
     const timeoutMinutes = Math.round(req.timeoutMs / MINUTE_MS);

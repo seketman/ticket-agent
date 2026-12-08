@@ -2,6 +2,7 @@ import { escapeHtml } from './html.js';
 import type { Analysis } from './analyze.js';
 import type { ReviewRecord } from '../storage/ticketStore.js';
 import type { OutgoingMail, TimeRange } from './ports.js';
+import type { SmokeRecord } from './smoke.js';
 import { gateToken, type Keyword } from './replies.js';
 
 /** Formats an instant in `timeZone` with a pattern of yyyy, MM, dd, HH and mm tokens. */
@@ -97,42 +98,61 @@ export function blockEmail(input: BlockEmailInput): OutgoingMail {
   return { subject: blockSubject(input.subjectPrefix, input.ticket.id, input.ticket.title, input.nonce), body };
 }
 
-export interface ReviewCleanInput {
+export interface SmokePassedInput {
   subjectPrefix: string;
   ticket: { id: string; title: string; url: string };
   branch: string;
   base: string;
-  /** Where the branch is checked out on the runner. */
+  head: string;
   worktree: string;
   /** "<sha> <subject>", newest first. */
   commits: string[];
   review: ReviewRecord;
-  /** Review rounds that needed a fix before this clean one. */
-  rounds: number;
-  threshold: string;
+  reviewRounds: number;
+  fixCycles: number;
+  smoke: SmokeRecord;
+  /** Screenshots the run listed but the orchestrator did not copy. */
+  screenshotsSkipped: number;
   sandbox: boolean;
 }
 
-/** The owner's notice that a ticket reached a clean review (M2's end): branch, commits, review and tests. Not a gate. */
-export function reviewCleanEmail(input: ReviewCleanInput): OutgoingMail {
-  const { review } = input;
-  const minutes = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 1000)} s`);
+/**
+ * The owner's notice that a ticket passed its smoke test (M3's end): the
+ * per-criterion result with evidence, the criteria to check by hand, the
+ * screenshots, and what the clean review found. Not a gate: M4 opens the PR.
+ */
+export function smokePassedEmail(input: SmokePassedInput): OutgoingMail {
+  const { smoke, review } = input;
+  const e = escapeHtml;
+  const rows = smoke.criteria
+    .map((c) => `<tr><td>${e(c.id)}</td><td>${e(c.text)}</td><td><strong>${e(c.status)}</strong></td><td>${e(c.evidence)}</td></tr>`)
+    .join('');
+  const unverified = smoke.criteria.filter((c) => c.status === 'not-verified');
+  const issues = smoke.issues.filter((i) => !i.blocking);
+  const shotsDir = smoke.artifactsDir.replace(/\\/g, '/');
+  const shots = smoke.screenshots.length
+    ? `<ul>${smoke.screenshots
+        .map((s) => `<li><a href="file:///${e(`${shotsDir}/${s.file}`.replace(/^\/+/, ''))}">${e(s.file)}</a>${s.criterionId ? ` (${e(s.criterionId)})` : ''}: ${e(s.caption)}</li>`)
+        .join('')}</ul>`
+    : '<p><em>No screenshot was kept.</em></p>';
   const tests = review.tests.length
-    ? `<ul>${review.tests.map((t) => `<li><code>${escapeHtml(t.command)}</code>: ${t.passed ? 'passed' : t.timedOut ? 'timed out' : `failed (exit ${t.exitCode})`} in ${minutes(t.durationMs)}</li>`).join('')}</ul>`
+    ? `<ul>${review.tests.map((t) => `<li><code>${e(t.command)}</code>: ${t.passed ? 'passed' : 'failed'}</li>`).join('')}</ul>`
     : '<p><em>No test commands are configured.</em></p>';
-  const findings = review.findings.length
-    ? `<ul>${review.findings.map((f) => `<li>[${escapeHtml(f.severity)}] ${escapeHtml(f.file)}${f.line !== null ? `:${f.line}` : ''} — ${escapeHtml(f.summary)}</li>`).join('')}</ul>`
-    : '<p><em>None.</em></p>';
   const body = [
     input.sandbox ? '<p><strong>Sandbox mode:</strong> nothing was pushed and no work-item write was sent.</p>' : '',
-    `<p><a href="${escapeHtml(input.ticket.url)}">#${escapeHtml(input.ticket.id)} ${escapeHtml(input.ticket.title)}</a>: the review is clean.</p>`,
-    `<p>Branch <code>${escapeHtml(input.branch)}</code> from ${escapeHtml(input.base)}, in the agent's clone at <code>${escapeHtml(input.worktree)}</code>. Nothing was pushed.</p>`,
-    `<h4>Commits</h4>${input.commits.length ? `<ul>${input.commits.map((c) => `<li><code>${escapeHtml(c)}</code></li>`).join('')}</ul>` : '<p><em>None.</em></p>'}`,
-    `<h4>Review</h4><p>Clean after ${input.rounds} fix round(s); no finding at or above "${escapeHtml(input.threshold)}". Remaining findings:</p>${findings}`,
+    `<p><a href="${e(input.ticket.url)}">#${e(input.ticket.id)} ${e(input.ticket.title)}</a>: the smoke test passed (run ${smoke.n}).</p>`,
+    `<p>Branch <code>${e(input.branch)}</code> at <code>${e(input.head.slice(0, 12))}</code>, from ${e(input.base)}, in <code>${e(input.worktree)}</code>. Nothing was pushed; M4 will open the pull request.</p>`,
+    smoke.derived ? '<p><strong>No acceptance criteria were found</strong> on the ticket or its parent: the criteria below were derived from the description and the approach.</p>' : '',
+    `<h4>Acceptance criteria</h4><table border="1" cellpadding="4"><tr><th>Id</th><th>Criterion</th><th>Status</th><th>Evidence</th></tr>${rows}</table>`,
+    unverified.length ? `<h4>Check by hand</h4><p>Not verified in the browser:</p><ul>${unverified.map((c) => `<li>${e(c.id)}: ${e(c.text)} — ${e(c.evidence)}</li>`).join('')}</ul>` : '',
+    issues.length ? `<h4>Other issues (not blocking)</h4><ul>${issues.map((i) => `<li>${e(i.summary)}</li>`).join('')}</ul>` : '',
+    `<h4>Screenshots</h4>${shots}${input.screenshotsSkipped ? `<p>${input.screenshotsSkipped} listed screenshot(s) were not kept (see screenshots.json).</p>` : ''}`,
+    `<p>Artifacts: <code>${e(smoke.artifactsDir)}</code></p>`,
+    `<h4>Commits</h4>${input.commits.length ? `<ul>${input.commits.map((c) => `<li><code>${e(c)}</code></li>`).join('')}</ul>` : '<p><em>None.</em></p>'}`,
+    `<h4>Review</h4><p>Clean after ${input.reviewRounds} review fix round(s) and ${input.fixCycles} smoke fix cycle(s). Remaining findings: ${review.findings.length}.</p>`,
     `<h4>Tests</h4>${tests}`,
-    '<p>The smoke test is not built yet (M3): the ticket waits in SMOKE_TESTING.</p>',
   ]
     .filter(Boolean)
     .join('\n');
-  return { subject: `${input.subjectPrefix} #${input.ticket.id} Review clean — ${input.ticket.title}`, body };
+  return { subject: `${input.subjectPrefix} #${input.ticket.id} Smoke passed — ${input.ticket.title}`, body };
 }

@@ -43,7 +43,8 @@ export function redactText(text: string): string {
 /** A short, redacted excerpt of external output (git or model stderr) for errors, logs and emails. */
 export const EXCERPT_CHARS = 300;
 export function excerpt(text: string, max = EXCERPT_CHARS): string {
-  const clean = redactText(text).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim();
+  // Control characters first: a secret split by them is whole again before the redactor looks.
+  const clean = redactText(text.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')).trim();
   return clean.length > max ? `…${clean.slice(-max)}` : clean;
 }
 

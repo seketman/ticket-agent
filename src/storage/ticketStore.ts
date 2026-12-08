@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { TimeRange } from '../core/ports.js';
+import type { SmokeRecord } from '../core/smoke.js';
 
 /** Ticket state machine states (see the design). */
 export const TICKET_STATES = [
@@ -10,6 +11,7 @@ export const TICKET_STATES = [
   'REVIEWING',
   'FIXING',
   'SMOKE_TESTING',
+  'SMOKE_PASSED',
   'OPENING_PR',
   'AWAITING_MERGE',
   'MERGING',
@@ -41,6 +43,8 @@ export interface TicketRow {
   work: WorkState;
   /** Review rounds that returned findings since the last reset. */
   reviewRounds: number;
+  /** Failed smoke tests (each sent to a fix) since the last reset (M3). */
+  fixCycles: number;
   updatedAt: string;
 }
 
@@ -73,9 +77,11 @@ export interface ReviewRecord {
 }
 
 /**
- * What the M2 phases recorded, so a replay continues instead of paying for a
- * run again: the verified result of implement, the review of the current
- * HEAD, and where the running fix started.
+ * What the work phases recorded, so a replay continues instead of paying for
+ * a run again. M2: the verified result of implement, the review of the
+ * current HEAD, and where the running fix started. M3: the smoke verdict of
+ * the current HEAD, the smoke run counter, what the fix fixes, and the app's
+ * pids while it runs.
  */
 export interface WorkState {
   /** HEAD after a verified implement run. */
@@ -92,6 +98,16 @@ export interface WorkState {
   removedUntracked?: string[];
   /** Set when the ticket's branch no longer exists in the clone (re-created): RETRY starts the implementation again. */
   branchLost?: boolean;
+  /** M3: the latest smoke verdict (passed or failed) with the HEAD it tested. Reused when HEAD has not moved. */
+  smoke?: SmokeRecord;
+  /** M3: smoke runs started for this ticket; numbers the artifacts folders `smoke-<n>`. */
+  smokeRuns?: number;
+  /** M3: what the current fix fixes: review findings (default) or a failed smoke test. */
+  fixSource?: 'review' | 'smoke';
+  /** M3: the fix cycle a smoke fix belongs to, set with fixSource 'smoke' (the fix prompt names it). */
+  smokeFixCycle?: number;
+  /** M3: app processes started and not yet stopped (cleared after a verified stop); a crash leaves them here. */
+  app?: Array<{ name: string; pid: number }>;
 }
 
 /**
@@ -146,6 +162,7 @@ interface RawTicket {
   base_commit: string | null;
   work: string | null;
   review_rounds: number;
+  fix_cycles: number;
   updated_at: string;
 }
 
@@ -282,13 +299,24 @@ export class TicketStore {
 
   /** Forgets the ticket's branch, base and work state: the implementation starts again from the current base. */
   resetWork(id: string): void {
-    this.db.prepare('UPDATE tickets SET branch = NULL, base_commit = NULL, work = NULL, review_rounds = 0, updated_at = ? WHERE id = ?').run(this.now().toISOString(), id);
+    this.db.prepare('UPDATE tickets SET branch = NULL, base_commit = NULL, work = NULL, review_rounds = 0, fix_cycles = 0, updated_at = ? WHERE id = ?').run(this.now().toISOString(), id);
   }
 
   setTrustedClone(trust: CloneTrust): void {
     this.db
       .prepare('INSERT INTO clone_trust (id, snapshot, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET snapshot = excluded.snapshot, updated_at = excluded.updated_at')
       .run(JSON.stringify(trust), this.now().toISOString());
+  }
+
+  /** Counts a failed smoke test sent to a fix (M3); returns the new count. */
+  addFixCycle(id: string): number {
+    this.db.prepare('UPDATE tickets SET fix_cycles = fix_cycles + 1, updated_at = ? WHERE id = ?').run(this.now().toISOString(), id);
+    return this.get(id)?.fixCycles ?? 0;
+  }
+
+  /** A RETRY after the smoke limit gives the ticket a fresh budget of fix cycles. */
+  resetFixCycles(id: string): void {
+    this.db.prepare('UPDATE tickets SET fix_cycles = 0, updated_at = ? WHERE id = ?').run(this.now().toISOString(), id);
   }
 
   resetReviewRounds(id: string): void {
@@ -467,6 +495,7 @@ function toTicket(r: RawTicket): TicketRow {
     baseCommit: r.base_commit ?? null,
     work: (parse(r.work ?? null) as WorkState | null) ?? {},
     reviewRounds: Number(r.review_rounds ?? 0),
+    fixCycles: Number(r.fix_cycles ?? 0),
     updatedAt: r.updated_at,
   };
 }

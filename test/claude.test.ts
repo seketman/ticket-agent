@@ -226,9 +226,25 @@ describe('M2 shell runs: Bash only when asked, always with the guard', () => {
       remote: 'upstream',
       protected: ['/agent/data', '/agent/config.local.json', '/home/dev/.ssh'],
       home: '/home/dev',
+      origin: null,
     });
     await runClaude(run, 'claude', request(), posixPaths, 'linux', guard);
     expect(JSON.parse(spawned!.env!.TICKET_AGENT_GUARD!).bash).toBe(false);
+  });
+
+  it('M3: a browser run gets --chrome and its origin in the guard config, and is refused without a guard or an origin', async () => {
+    let spawned: { args: string[]; options?: ProcessOptions } | undefined;
+    const run = async (_c: string, args: string[], options?: ProcessOptions) => {
+      spawned = { args, options };
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+    await expect(runClaude(run, 'claude', request({ chrome: true, browserOrigin: 'https://localhost:3000' }), posixPaths, 'linux')).rejects.toThrow(/browser run/);
+    await expect(runClaude(run, 'claude', request({ chrome: true }), posixPaths, 'linux', guard)).rejects.toThrow(/browser run/);
+    expect(spawned).toBeUndefined();
+    await runClaude(run, 'claude', request({ chrome: true, browserOrigin: 'https://localhost:3000' }), posixPaths, 'linux', guard);
+    expect(spawned!.args).toContain('--chrome');
+    expect(JSON.parse(spawned!.options!.env!.TICKET_AGENT_GUARD!).origin).toBe('https://localhost:3000');
+    expect(buildClaudeArgs(request(), posixPaths, 'linux')).not.toContain('--chrome');
   });
 
   it('quotes the hook command with forward slashes, so Git Bash and cmd.exe read it alike', () => {

@@ -81,8 +81,14 @@ export const NO_SYNC_KINDS: readonly string[] = [GATE_REPLY];
 /** Default bound for stop() to wait for the event in progress. */
 export const DEFAULT_STOP_TIMEOUT_MS = 2 * MINUTE_MS;
 
-/** After the running children were killed, how long stop() still waits for the event to unwind. */
-export const ABORT_UNWIND_MS = 10_000;
+/**
+ * After the running children were killed, how long stop() still waits for the
+ * event to unwind. Sized for the slowest unwind, a smoke run's: the app stop
+ * (all trees killed at once, ≤ 5 s grace for the exits, ≤ 5 s more for the
+ * ports to free, plus one 1 s probe: ≤ 11 s), then the clone checks after the
+ * app (a few git reads and a clean, a few seconds), with margin.
+ */
+export const ABORT_UNWIND_MS = 30_000;
 
 /** The wait before attempt `attempts + 1`. */
 export function retryDelay(attempts: number, delays: readonly number[] = RETRY_DELAYS_MS): number {

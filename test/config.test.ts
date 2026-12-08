@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -25,10 +25,10 @@ describe('config validation', () => {
   it('fills agent defaults from the field defaults, whether the section is missing or partial, and keeps it strict', () => {
     const missing = validRawConfig();
     delete missing.agent;
-    expect(parseConfig(missing).agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, implementTimeoutMinutes: 90, loginWarnDays: 3 });
+    expect(parseConfig(missing).agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, implementTimeoutMinutes: 90, smokeTimeoutMinutes: 45, loginWarnDays: 3 });
     const partial = validRawConfig();
     partial.agent = { model: 'sonnet' };
-    expect(parseConfig(partial).agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, implementTimeoutMinutes: 90, loginWarnDays: 3, model: 'sonnet' });
+    expect(parseConfig(partial).agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, implementTimeoutMinutes: 90, smokeTimeoutMinutes: 45, loginWarnDays: 3, model: 'sonnet' });
     const typo = validRawConfig();
     typo.agent = { comand: 'claude' };
     expect(() => parseConfig(typo)).toThrow(/comand/);
@@ -250,5 +250,105 @@ describe('M2 config', () => {
       expect.stringMatching(/^stack\.testCommands: still contains placeholders/),
       expect.stringMatching(/^workflow\.reviewBlockingSeverity:/),
     ]);
+  });
+});
+
+describe('M3 app config', () => {
+  const withApp = (mutate: (app: any) => void) => {
+    const raw = validRawConfig();
+    mutate(raw.app);
+    return raw;
+  };
+
+  it('accepts the fixture app and fills defaults', () => {
+    const raw = validRawConfig();
+    delete raw.app.setup[0].cwd;
+    delete raw.app.start[0].startupTimeoutMinutes;
+    const app = parseConfig(raw).app;
+    expect(app.setup[0]).toMatchObject({ cwd: '.', timeoutMinutes: 15 });
+    expect(app.start[0]).toMatchObject({ startupTimeoutMinutes: 10, ports: [] });
+  });
+
+  it('is strict: the removed workdir and chromeProfile keys, or a typo, fail', () => {
+    expect(problemsOf(withApp((a) => (a.workdir = '/x')))).toEqual([expect.stringMatching(/^app: .*workdir/)]);
+    expect(problemsOf(withApp((a) => (a.smoke.chromeProfile = 'Profile 2')))).toEqual([expect.stringMatching(/^app\.smoke: .*chromeProfile/)]);
+    expect(problemsOf(withApp((a) => (a.start[0].helthUrl = 'x')))).toEqual([expect.stringMatching(/^app\.start\.0: .*helthUrl/)]);
+  });
+
+  it('keeps every cwd relative to the worktree, without ".."', () => {
+    for (const cwd of ['/abs', 'C:\\abs', '\\abs', '../up', 'web/../../up', 'web\\..\\..']) {
+      expect(problemsOf(withApp((a) => (a.start[1].cwd = cwd)))).toEqual([expect.stringMatching(/^app\.start\.1\.cwd: /)]);
+    }
+    expect(() => parseConfig(withApp((a) => (a.start[1].cwd = 'src/web..app')))).not.toThrow();
+  });
+
+  it('refuses credential and git-block variables in env maps (secrets stay in the app\'s own store)', () => {
+    for (const key of ['DB_PASSWORD', 'API_TOKEN', 'X_SECRET', 'SERVICE_API_KEY', 'GIT_CONFIG_COUNT', 'GCM_INTERACTIVE', 'SSH_AUTH_SOCK', 'git_dir', 'PASSWORD_FILE', 'MyTokenUrl', 'secretKey', 'STRIPE_APIKEY', 'APIKEY', 'NODE_OPTIONS', 'node_options', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'GH_PAT', 'AWS_ACCESS_KEY', 'SSL_PRIVATE_KEY', 'GOOGLE_APPLICATION_CREDENTIALS', 'DOTNET_STARTUP_HOOKS', 'JAVA_TOOL_OPTIONS', 'BASH_ENV', 'ENV', 'env']) {
+      expect(problemsOf(withApp((a) => (a.start[0].env = { [key]: 'v' })))).toEqual([expect.stringMatching(new RegExp(`^app\\.start\\.0\\.env\\.${key}: .*secrets stay`))]);
+    }
+    expect(problemsOf(withApp((a) => (a.setup[0].env = { 'BAD-NAME': 'v' })))).toHaveLength(1);
+    // Credentials inside a URL value are refused too; a plain URL is fine.
+    for (const value of [
+      'postgres://app:hunter2@localhost:5432/db',
+      'https://user:@host/x',
+      'Server=x;Url=redis://:pw@127.0.0.1:6379',
+      'https://ghp_abc123@host.example/r.git',
+      'Server=localhost;Database=app;User Id=sa;Password=hunter2',
+      'Host=db;PWD = x',
+    ]) {
+      expect(problemsOf(withApp((a) => (a.start[0].env = { DB_URL: value })))).toEqual([expect.stringMatching(/^app\.start\.0\.env\.DB_URL: a credential/)]);
+    }
+    expect(() =>
+      parseConfig(
+        withApp((a) => (a.start[0].env = { API_URL: 'https://localhost:5001/api?next=/a@b', MAIL: 'dev@example.com', NODE_ENV: 'development', ENVIRONMENT: 'dev', APP_ENV: 'x', CONN: 'Server=localhost;Database=app;Trusted_Connection=True' })),
+      ),
+    ).not.toThrow();
+    expect(() => parseConfig(withApp((a) => (a.start[0].env = { ASPNETCORE_ENVIRONMENT: 'Development', SSL_CRT_FILE: '{worktree}/cert.pem' })))).not.toThrow();
+  });
+
+  it('needs loopback health URLs with an explicit port', () => {
+    for (const url of ['https://localhost/health', 'https://example.com:3000', 'ftp://localhost:21', 'https://localhost:70000', 'https://localhost:3000 x']) {
+      expect(problemsOf(withApp((a) => (a.start[0].healthUrl = url))).some((p) => p.startsWith('app.start.0.healthUrl'))).toBe(true);
+    }
+    for (const url of ['http://127.0.0.1:5000/health', 'https://[::1]:5001', 'https://LOCALHOST:5001/x']) {
+      expect(() => parseConfig(withApp((a) => (a.start[0].healthUrl = url)))).not.toThrow();
+    }
+  });
+
+  it('needs the smoke baseUrl origin to be one start entry\'s origin', () => {
+    expect(problemsOf(withApp((a) => (a.smoke.baseUrl = 'https://localhost:4000')))).toEqual([expect.stringMatching(/^app\.smoke\.baseUrl: .*origin/)]);
+    expect(problemsOf(withApp((a) => (a.smoke.baseUrl = 'http://localhost:3000')))).toEqual([expect.stringMatching(/^app\.smoke\.baseUrl: .*origin/)]);
+    expect(() => parseConfig(withApp((a) => (a.smoke.baseUrl = 'https://localhost:3000/app/')))).not.toThrow();
+  });
+
+  it('needs unique names (they become log file names) and at least one start entry', () => {
+    expect(problemsOf(withApp((a) => (a.setup[0].name = 'API')))).toEqual([expect.stringMatching(/used twice/)]);
+    expect(problemsOf(withApp((a) => (a.start[0].name = 'a b')))).toEqual([expect.stringMatching(/^app\.start\.0\.name: /)]);
+    expect(problemsOf(withApp((a) => (a.start = [])))).toEqual([expect.stringMatching(/^app\.start: /)]);
+  });
+
+  it('needs absolute screenshot dirs', () => {
+    expect(problemsOf(withApp((a) => (a.smoke.screenshotDirs = ['shots'])))).toEqual([expect.stringMatching(/^app\.smoke\.screenshotDirs\.0: /)]);
+    for (const d of ['/tmp/shots', 'C:\\Users\\dev\\shots', '\\\\server\\share']) expect(() => parseConfig(withApp((a) => (a.smoke.screenshotDirs = [d])))).not.toThrow();
+  });
+
+  it('reports every string under app that is still a placeholder, env values included, without duplicate schema errors', () => {
+    const raw = validRawConfig();
+    raw.app.start[0].healthUrl = 'https://localhost:<port>/<health>';
+    raw.app.start[1].env = { SSL_CRT_FILE: '<path to the dev cert>' };
+    const problems = problemsOf(raw);
+    expect(problems).toContain('app.start.0.healthUrl: still a placeholder ("https://localhost:<port>/<health>"); set the real value in config.local.json');
+    expect(problems.some((p) => p.startsWith('app.start.1.env.SSL_CRT_FILE: still a placeholder'))).toBe(true);
+    expect(problems.filter((p) => p.startsWith('app.start.0.healthUrl'))).toHaveLength(1);
+  });
+
+  it('config.example.json shows the M3 shape: every app value is a placeholder', () => {
+    const raw = validRawConfig();
+    const example = JSON.parse(readFileSync(path.join(import.meta.dirname, '..', 'config.example.json'), 'utf8'));
+    raw.app = example.app;
+    const problems = problemsOf(raw);
+    expect(problems.every((p) => p.startsWith('app.'))).toBe(true);
+    expect(problems.some((p) => p.startsWith('app.smoke.baseUrl: still a placeholder'))).toBe(true);
+    expect(example.agent.smokeTimeoutMinutes).toBe(45);
   });
 });

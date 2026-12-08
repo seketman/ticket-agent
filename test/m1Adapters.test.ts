@@ -54,7 +54,7 @@ describe('Azure DevOps detail reader', () => {
               { rel: 'AttachedFile', url: 'https://dev.azure.com/a/1', attributes: { name: 'mock.png' } },
             ],
           })
-        : json({ id: 40, fields: { 'System.Title': 'Story', 'System.WorkItemType': 'User Story', 'System.Description': 'story text' } }),
+        : json({ id: 40, fields: { 'System.Title': 'Story', 'System.WorkItemType': 'User Story', 'System.Description': 'story text', 'Microsoft.VSTS.Common.AcceptanceCriteria': 'story ac' } }),
     );
     const detail = await new AzureDevOpsWorkItemDetailReader(http, cfg).getWorkItem(42);
     expect(calls[0]!.url).toContain('/Example%20Project/_apis/wit/workitems/42?$expand=relations&api-version=7.1');
@@ -64,10 +64,12 @@ describe('Azure DevOps detail reader', () => {
       assignedTo: 'owner@example.com',
       description: '<p>desc</p>',
       acceptanceCriteria: 'ac',
-      parent: { id: 40, title: 'Story', type: 'User Story' },
+      // M3: the parent story's acceptance criteria come from the same parent request (two calls in all).
+      parent: { id: 40, title: 'Story', type: 'User Story', acceptanceCriteria: 'story ac' },
       attachments: [{ name: 'mock.png', url: 'https://dev.azure.com/a/1' }],
     });
     expect(detail.fields).toEqual({ 'System.Tags': 'ui', 'parent.System.Description': 'story text' });
+    expect(calls).toHaveLength(2);
   });
 
   it('getRange returns the start and finish dates, or null when either is missing', async () => {
@@ -175,7 +177,7 @@ describe('M1 config', () => {
     delete raw.workflow.maxAnswerRounds;
     const config = parseConfig(raw);
     expect(config.mailbox.adapter).toBe('local');
-    expect(config.agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, implementTimeoutMinutes: 90, loginWarnDays: 3 });
+    expect(config.agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, implementTimeoutMinutes: 90, smokeTimeoutMinutes: 45, loginWarnDays: 3 });
     expect(config.workflow.maxAnswerRounds).toBe(3);
   });
 

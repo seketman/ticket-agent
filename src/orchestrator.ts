@@ -1,5 +1,5 @@
 import type { EventEmitter } from 'node:events';
-import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +10,9 @@ import { AzureDevOpsWorkItemReader } from './adapters/azure-devops/workItemReade
 import { AzureDevOpsWorkItemWriter } from './adapters/azure-devops/workItemWriter.js';
 import { LocalMailbox, localMailboxPaths } from './adapters/local/mailbox.js';
 import { SandboxWorkItemWriter } from './adapters/sandbox/workItemWriter.js';
-import { checkGuard, guardCommand, modelEnvironment, runClaude, type ProtectedPaths, type RunGuard } from './core/claude.js';
+import { checkGuard, credentialPaths, guardCommand, modelEnvironment, runClaude, type ProtectedPaths, type RunGuard } from './core/claude.js';
+import { CommandAppRunner } from './adapters/app/commandAppRunner.js';
+import { isInside, safeId } from './core/pathUtil.js';
 import { AgentClone } from './adapters/git/agentClone.js';
 import { TicketWorktrees } from './adapters/git/worktrees.js';
 import { runTestCommands } from './core/testRunner.js';
@@ -241,6 +243,7 @@ export interface BuildWorkerInput {
 
 export interface BuiltWorker {
   worker: Worker;
+  workflow: TicketWorkflow;
   mailbox: LocalMailbox;
   authMonitor: ClaudeAuthMonitor;
   /** The worker's heartbeat section; null when its counters cannot be read. */
@@ -284,6 +287,7 @@ export function buildWorker({
     throw new StartupError(`codeHost.clone.reference "${cloneCfg.reference}" is not a directory.`);
   }
   assertAgentCommand(config.agent.command);
+  assertScreenshotDirs(config.app.smoke.screenshotDirs, protectedPaths);
   if (!existsSync(GUARD_HOOK_SCRIPT)) throw new StartupError(`The guard hook "${GUARD_HOOK_SCRIPT}" is missing; reinstall the agent.`);
   // Every child (model run, git, auth status) is killed if shutdown outlives the worker's drain bound.
   const shutdown = new AbortController();
@@ -338,10 +342,17 @@ export function buildWorker({
       worktrees,
       runTests: (cwd) => runTestCommands(baseRun, config.stack.testCommands, { cwd, env: modelEnv, timeoutMs: config.workflow.testTimeoutMinutes * MINUTE_MS }),
       checkGuard: () => checkGuard(baseRun, process.execPath, GUARD_HOOK_SCRIPT, modelEnv, paths.workspace),
+      // M3: the app runs model-written code, so it gets the model environment; shutdown stops it.
+      smoke: {
+        app: new CommandAppRunner({ config: config.app, run: baseRun, logger }),
+        env: modelEnv,
+        artifactsRoot: path.join(paths.root, 'artifacts'),
+        signal: shutdown.signal,
+      },
     },
     runLog: (ticketId, record) => {
       mkdirSync(paths.logs, { recursive: true });
-      appendFileSync(path.join(paths.logs, `${ticketId.replace(/[^0-9A-Za-z_-]/g, '_')}.jsonl`), JSON.stringify({ ts: new Date().toISOString(), ...record }) + '\n');
+      appendFileSync(path.join(paths.logs, `${safeId(ticketId)}.jsonl`), JSON.stringify({ ts: new Date().toISOString(), ...record }) + '\n');
     },
     logger,
   });
@@ -382,7 +393,36 @@ export function buildWorker({
   // Shell phases are refused in live mode until open item 28 (see SHELL_NEEDS_SANDBOX); said once at startup.
   if (!config.sandbox) logger.warn('workflow.shell-phases-disabled', { reason: SHELL_NEEDS_SANDBOX });
   logger.info('workflow.ready', { sandbox: config.sandbox, mailbox: 'local', base: `${remote}/${baseBranch}` });
-  return { worker, mailbox, authMonitor, heartbeat };
+  return { worker, workflow, mailbox, authMonitor, heartbeat };
+}
+
+/**
+ * `app.smoke.screenshotDirs` may not overlap `data/`, the config file or a
+ * credential location, compared as real paths (symlinks and junctions
+ * resolved): the orchestrator copies files from them on a model's say-so.
+ */
+export function assertScreenshotDirs(dirs: readonly string[], paths: ProtectedPaths, plat: NodeJS.Platform = platform()): void {
+  const P = plat === 'win32' ? path.win32 : path.posix;
+  // Real paths where they exist (a symlink or junction into data/ is the protected path), on both sides.
+  // A path that does not exist yet: its deepest existing ancestor's real path, plus the rest.
+  const real = (s: string): string => {
+    const abs = P.resolve(s);
+    try {
+      return realpathSync.native(abs);
+    } catch {
+      const parent = P.dirname(abs);
+      return parent === abs ? abs : P.join(real(parent), P.basename(abs));
+    }
+  };
+  const norm = (s: string) => (plat === 'win32' ? real(s).toLowerCase() : real(s));
+  const protectedList = [paths.dataRoot, ...(paths.configFile ? [paths.configFile] : []), ...(paths.credentials ?? credentialPaths(plat).map((c) => c.path))];
+  for (const d of dirs) {
+    for (const prot of protectedList) {
+      if (isInside(norm(d), norm(prot), P) || isInside(norm(prot), norm(d), P)) {
+        throw new StartupError(`app.smoke.screenshotDirs entry "${d}" overlaps the protected path "${prot}".`);
+      }
+    }
+  }
 }
 
 /** The run window with the holidays folded in: a holiday counts as outside it, so nothing is polled or started that day. */
@@ -492,6 +532,11 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
     // Built before the poller starts, so a configuration error leaves nothing running.
     built = buildWorker({ config, baseDir, paths, adapters, db, inbox, logger, deps });
     const startedWorker = built;
+    // Open item 29: tickets waiting in SMOKE_TESTING (parked by M2, or left by a crash) get their smoke event.
+    if (built) {
+      const resumed = built.workflow.resumeSmokeTesting();
+      if (resumed) logger.info('workflow.smoke-resumed', { count: resumed });
+    }
     logger.info('orchestrator.mode', {
       mode: config.sandbox ? 'sandbox' : 'live',
       mailbox: config.mailbox.adapter,

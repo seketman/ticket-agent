@@ -217,7 +217,7 @@ async function harness(opts: Options = {}) {
 }
 
 describe('M2 workflow: implement → review → fix (real git, scripted model)', () => {
-  it('implements, fixes a review finding, and reaches a clean review: SMOKE_TESTING and a notice; nothing pushed', async () => {
+  it('implements, fixes a review finding, and reaches a clean review: SMOKE_TESTING with the smoke phase enqueued; nothing pushed', async () => {
     const h = await harness({ reviews: [[finding('major'), finding('nit', 'naming')], [finding('minor', 'could be simpler')]] });
     await h.approve(7, 'Use the second column.');
     await h.drain();
@@ -250,13 +250,9 @@ describe('M2 workflow: implement → review → fix (real git, scripted model)',
     expect(git(h.upstream, 'rev-parse', 'develop')).toBe(h.upstreamDevelop);
     expect(git(h.upstream, 'branch', '--list', 'reqs/*')).toBe('');
 
-    const notice = h.notes.find((x) => x.kind === 'review-clean')!;
-    expect(notice.subject).toBe('[Ticket Agent] #7 Review clean — Item 7');
-    expect(notice.body).toContain('reqs/7_item-7');
-    expect(notice.body).toContain('Add fix-1.txt');
-    expect(notice.body).toContain('npm test');
-    expect(notice.body).toContain('could be simpler');
-    expect(notice.body).toContain('Sandbox mode');
+    // M3: no separate "Review clean" notice; the smoke phase is enqueued (this harness has no smoke deps, so it is dropped).
+    expect(h.notes.filter((x) => x.kind === 'review-clean')).toEqual([]);
+    expect(h.logger.lines.some((l) => l.event === 'workflow.phase-unavailable' && (l.data as { phase: string }).phase === 'smoke')).toBe(true);
     expect(h.inbox.pendingCount()).toBe(0);
   });
 

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -20,6 +20,7 @@ import {
 } from '../src/orchestrator.js';
 import { openDatabase } from '../src/storage/db.js';
 import { Inbox } from '../src/storage/inbox.js';
+import { TicketStore } from '../src/storage/ticketStore.js';
 import { silentLogger, validRawConfig, workItem } from './helpers/fixtures.js';
 
 // Handles closed and temp dirs removed after each test, so the suite also runs on Windows (EBUSY).
@@ -211,6 +212,61 @@ describe('startOrchestrator', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('M3: enqueues the smoke phase at startup for a ticket M2 parked in SMOKE_TESTING (open item 29)', async () => {
+    const { config, baseDir, deps, paths } = setup((raw) => {
+      raw.mailbox = { adapter: 'local', subjectPrefix: '[TA]' };
+      raw.codeHost.clone = { url: 'https://host.example/r.git' };
+    });
+    const fields = Object.values(config.workItems.fields).map((referenceName) => ({ referenceName }));
+    deps.fetchFn = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('/_apis/connectionData')) return json({ authenticatedUser: { properties: { Account: { $value: config.owner.email } } } });
+      if (url.includes('/_apis/wit/fields')) return json({ value: fields });
+      return json({ workItems: [] });
+    }) as typeof fetch;
+    deps.run = (async (command: string) => {
+      if (command === 'claude') return { code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', loginExpiresAt: '2099-01-01T00:00:00Z' }), stderr: '' };
+      return { code: 0, stdout: config.owner.githubAccount, stderr: '' };
+    }) as typeof deps.run;
+    const db = track(openDatabase(paths.stateDb));
+    // As M2 left it: the ticket parked in SMOKE_TESTING, its events all handled.
+    const seed = new Inbox(db);
+    seed.recordNewAssignment(workItem(5));
+    seed.complete(seed.claimNext()!);
+    new TicketStore(db).setState('5', 'SMOKE_TESTING');
+    db.close();
+    const orchestrator = await startOrchestrator(config, baseDir, deps);
+    try {
+      expect(deps.logger.lines.find((l) => l.event === 'workflow.smoke-resumed')).toMatchObject({ data: { count: 1 } });
+      expect(new Inbox(track(openDatabase(paths.stateDb))).hasPendingPhase('5')).toBe(true);
+    } finally {
+      await orchestrator.stop();
+    }
+  });
+
+  it('M3: refuses screenshot dirs that overlap data/, the config or a credential path', async () => {
+    const { assertScreenshotDirs } = await import('../src/orchestrator.js');
+    const paths = { dataRoot: '/agent/data', configFile: '/agent/config.local.json', credentials: ['/home/dev/.ssh'] };
+    expect(() => assertScreenshotDirs(['/home/dev/shots'], paths, 'linux')).not.toThrow();
+    for (const d of ['/agent/data/x', '/agent', '/home/dev/.ssh', '/']) expect(() => assertScreenshotDirs([d], paths, 'linux')).toThrow(StartupError);
+    expect(() => assertScreenshotDirs(['C:\\Agent\\Data\\shots'], { dataRoot: 'C:\\agent\\data', credentials: [] }, 'win32')).toThrow(/overlaps/);
+    // A symlink that leads into data/ (or a credential dir) is that path.
+    const base = mkdtempSync(path.join(tmpdir(), 'ta-shotdirs-'));
+    dirs.push(base);
+    const data = path.join(base, 'data');
+    const cred = path.join(base, 'cred');
+    mkdirSync(path.join(data, 'artifacts'), { recursive: true });
+    mkdirSync(cred);
+    symlinkSync(path.join(data, 'artifacts'), path.join(base, 'shots'));
+    symlinkSync(cred, path.join(base, 'shots2'));
+    const real = { dataRoot: data, credentials: [cred] };
+    expect(() => assertScreenshotDirs([path.join(base, 'shots')], real, 'linux')).toThrow(/overlaps/);
+    expect(() => assertScreenshotDirs([path.join(base, 'shots2')], real, 'linux')).toThrow(/overlaps/);
+    // And a protected path given through a symlink is compared in real form too.
+    symlinkSync(data, path.join(base, 'data-link'));
+    expect(() => assertScreenshotDirs([path.join(data, 'x')], { dataRoot: path.join(base, 'data-link'), credentials: [] }, 'linux')).toThrow(/overlaps/);
   });
 
   it('hands out again, at startup, events a crashed run had claimed', async () => {

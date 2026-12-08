@@ -246,6 +246,16 @@ export class Inbox {
     return this.enqueue({ source: WORKFLOW_SOURCE, sourceId, kind: PHASE, payload });
   }
 
+  /** True when a phase event for the ticket is still to be handled (claimed or not, not dead). */
+  hasPendingPhase(ticketId: string): boolean {
+    const row = this.db
+      .prepare(
+        "SELECT 1 AS x FROM inbox WHERE kind = ? AND processed_at IS NULL AND dead_at IS NULL AND json_extract(payload, '$.ticketId') = ? LIMIT 1",
+      )
+      .get(PHASE, ticketId);
+    return row !== undefined;
+  }
+
   /** Dead letters whose ticket was not blocked and reported yet. */
   unhandledDeadLetters(): InboxEvent[] {
     return (

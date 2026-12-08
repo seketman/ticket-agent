@@ -5,10 +5,10 @@ import { SEVERITIES } from '../core/workPhases.js';
 /**
  * Config schema. Unknown keys fail validation (a typo such as "sandbx" is not
  * ignored) at the top level and in `agent`, `heartbeat`, the local mailbox and
- * `codeHost.clone`. Every other section is checked for the fields and value
- * formats the agent reads, but extra keys in it are ignored. Sections for
- * later milestones (the graph mailbox, design, app, M2+ workflow limits) are
- * validated for shape only, so an install can keep their placeholders.
+ * `codeHost.clone` and `app` (M3). Every other section is checked for the
+ * fields and value formats the agent reads, but extra keys in it are ignored.
+ * Sections for later milestones (the graph mailbox, design, M4+ workflow
+ * limits) are validated for shape only, so an install can keep their placeholders.
  */
 
 const hhmm = z
@@ -151,12 +151,139 @@ const agent = z
     runTimeoutMinutes: z.number().int().min(1).max(240).default(30),
     /** Upper bound for one implement or fix run, in minutes: they build and run tests. */
     implementTimeoutMinutes: z.number().int().min(1).max(480).default(90),
+    /** Upper bound for one smoke run (`claude -p --chrome`), in minutes. */
+    smokeTimeoutMinutes: z.number().int().min(1).max(240).default(45),
     /** Optional model alias or id passed as --model. */
     model: z.string().min(1).optional(),
     /** Warn (log, notice, heartbeat) this many days before the Claude login expires. */
     loginWarnDays: z.number().int().min(0).max(60).default(3),
   })
   .strict();
+
+/** Names of app processes: they become log file names. */
+const appName = z.string().regex(/^[A-Za-z0-9_-]{1,40}$/, 'only letters, digits, "-" and "_" (at most 40)');
+
+/**
+ * A directory relative to the ticket's worktree: not absolute, no ".." segment.
+ * The runner also checks that it resolves (symlinks followed) inside the worktree.
+ */
+export const worktreeRelativeDir = z
+  .string()
+  .min(1)
+  .refine((d) => !/^([\\/]|[A-Za-z]:)/.test(d), { message: 'must be relative to the worktree, not absolute' })
+  .refine((d) => !d.split(/[\\/]/).includes('..'), { message: 'must not contain ".."' });
+
+/**
+ * Environment variables an app entry may not set: credential names (what
+ * `modelEnvironment` scrubs; secrets never go in config), what undoes the git
+ * block, and what injects code into processes or shells (NODE_OPTIONS, the
+ * dynamic loader's preload variables, .NET startup hooks, Java agent options,
+ * shell startup files).
+ */
+export const APP_ENV_REFUSED =
+  /PASSWORD|SECRET|TOKEN|APIKEY|API_KEY|PRIVATE_KEY|CREDENTIAL|(_PAT|_ACCESS_KEY)$|^(GIT_|GCM_|SSH_|DYLD_)|^(NODE_OPTIONS|LD_PRELOAD|DOTNET_STARTUP_HOOKS|JAVA_TOOL_OPTIONS|BASH_ENV|ENV)$/i;
+
+/**
+ * Credentials in an env value, refused: a URL with any userinfo
+ * (`scheme://user:pass@host`, or a token as the user), or a connection
+ * string's `password=` / `pwd=`.
+ */
+export const VALUE_CREDENTIALS = /[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]+@|\b(password|pwd)\s*=/i;
+
+const appEnv = z
+  .record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'not a valid variable name'), z.string())
+  .default({})
+  .superRefine((env, ctx) => {
+    for (const [key, value] of Object.entries(env)) {
+      if (APP_ENV_REFUSED.test(key)) {
+        ctx.addIssue({ code: 'custom', path: [key], message: 'credential, git-block and code-injection variables may not be set here; secrets stay in the app\'s own local store' });
+      }
+      if (VALUE_CREDENTIALS.test(value)) {
+        ctx.addIssue({ code: 'custom', path: [key], message: 'a credential (a URL with a user, or a password= setting) may not be set here; secrets stay in the app\'s own local store' });
+      }
+    }
+  });
+
+/** http(s) on a loopback host with an explicit port. */
+export const LOOPBACK_URL = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})(\/[^\s]*)?$/i;
+
+const loopbackUrl = z
+  .string()
+  .regex(LOOPBACK_URL, 'expected http(s)://localhost:<port>/... (or 127.0.0.1 / [::1]) with an explicit port')
+  .refine((u) => {
+    const port = Number(LOOPBACK_URL.exec(u)?.[2]);
+    return port >= 1 && port <= 65535;
+  }, { message: 'port out of range' });
+
+const appSetup = z
+  .object({
+    name: appName,
+    cmd: z.string().min(1),
+    cwd: worktreeRelativeDir.default('.'),
+    env: appEnv,
+    timeoutMinutes: z.number().int().min(1).max(120).default(15),
+  })
+  .strict();
+
+const appStart = z
+  .object({
+    name: appName,
+    cmd: z.string().min(1),
+    cwd: worktreeRelativeDir.default('.'),
+    env: appEnv,
+    healthUrl: loopbackUrl,
+    startupTimeoutMinutes: z.number().int().min(1).max(60).default(10),
+    /** Extra ports the process listens on, checked like the health URL's. */
+    ports: z.array(z.number().int().min(1).max(65535)).default([]),
+  })
+  .strict();
+
+/** The origin of a loopback URL (lowercase host, explicit port). */
+export function urlOrigin(u: string): string {
+  return new URL(u).origin;
+}
+
+const isAbsoluteAnywhere = (p: string) => /^(\/|[A-Za-z]:[\\/]|\\\\)/.test(p);
+
+/** M3: how the AppRunner starts the project app from a ticket's worktree (design: App runner (M3)). */
+const app = z
+  .object({
+    setup: z.array(appSetup).default([]),
+    start: z.array(appStart).min(1, 'list at least one start entry'),
+    smoke: z
+      .object({
+        baseUrl: loopbackUrl,
+        /** Absolute directories screenshots may be copied from (open item 31). Empty: none copied. */
+        screenshotDirs: z.array(z.string().min(1).refine(isAbsoluteAnywhere, { message: 'must be an absolute path' })).default([]),
+      })
+      .strict(),
+  })
+  .strict()
+  .superRefine((a, ctx) => {
+    const names = [...a.setup.map((s) => s.name), ...a.start.map((s) => s.name)];
+    const seen = new Set<string>();
+    for (const n of names) {
+      if (seen.has(n.toLowerCase())) ctx.addIssue({ code: 'custom', path: ['start'], message: `the name "${n}" is used twice` });
+      seen.add(n.toLowerCase());
+    }
+    if (!a.start.length) return; // reported by the start rule
+    let base: string | null = null;
+    try {
+      base = urlOrigin(a.smoke.baseUrl);
+    } catch {
+      return; // reported by the URL rule
+    }
+    const origins = a.start.flatMap((s) => {
+      try {
+        return [urlOrigin(s.healthUrl)];
+      } catch {
+        return [];
+      }
+    });
+    if (!origins.includes(base)) ctx.addIssue({ code: 'custom', path: ['smoke', 'baseUrl'], message: 'its origin must equal the origin of one app.start healthUrl' });
+  });
+
+export type AppConfig = z.infer<typeof app>;
 
 export type HeartbeatConfig = z.infer<typeof heartbeatEnabled>;
 
@@ -257,11 +384,7 @@ export const configSchema = z
     // prefault: a missing section is parsed as {}, so the field defaults above are the only defaults.
     agent: agent.prefault({}),
     design: z.object({ adapter: z.literal('figma-mcp') }),
-    app: z.object({
-      workdir: z.string(),
-      start: z.array(z.object({ name: z.string(), cmd: z.string(), healthUrl: z.string() })),
-      smoke: z.object({ baseUrl: z.string(), chromeProfile: z.string() }),
-    }),
+    app,
     stack: z.object({ summary: z.string(), testCommands: z.array(z.string()) }),
     polling: z.object({ intervalSeconds: z.number().int().min(30).max(3600) }),
     schedule: z.object({
@@ -285,8 +408,9 @@ export const configSchema = z
       maxAnswerRounds: z.number().int().min(1).max(10).default(3),
       /** Review rounds with findings (each followed by a fix) before the ticket is blocked behind RETRY. */
       maxReviewRounds: z.number().int().min(1),
-      // Reserved for M3+ (still accepted, not yet read): smoke fix cycles, owner changes, worktree retention.
+      /** Failed smoke tests (each followed by fix and review) before the ticket is blocked (step smoke-limit). */
       maxFixCycles: z.number().int().min(1),
+      // Reserved for M4+ (still accepted, not yet read): owner changes, worktree retention.
       maxOwnerChanges: z.number().int().min(0),
       worktreeRetentionDays: z.number().int().min(0),
       /** Findings at or above this severity make a review not clean. */

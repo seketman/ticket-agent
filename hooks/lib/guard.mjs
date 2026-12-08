@@ -8,7 +8,12 @@
  *
  * The guard configuration comes from the TICKET_AGENT_GUARD environment
  * variable (JSON), set by the orchestrator on the model's process:
- *   { root, bash, branch, branches[], protected[], home }
+ *   { root, bash, branch, branches[], protected[], home, origin }
+ *
+ * Browser tools (Claude in Chrome, M3 smoke runs): without an `origin` every
+ * one is denied; with one, `navigate` (alone or inside `browser_batch`) must
+ * stay on that origin, and the tools that run page scripts or read local
+ * files (`javascript_tool`, `file_upload`, `upload_image`) are always denied.
  *
  * It is a best-effort SECOND layer and stops only plain attempts. Text
  * matching cannot see through an interpreter (python -c, node -e, a script
@@ -462,6 +467,87 @@ function checkFileTool(tool, input, guard, platform) {
   return null;
 }
 
+/** Prefix of the Claude in Chrome tools. */
+const CHROME_PREFIX = 'mcp__claude-in-chrome__';
+
+/** Chrome tools never allowed: page scripts can read the session's tokens and send them anywhere; uploads read local files. */
+const CHROME_DENIED = new Set(['javascript_tool', 'file_upload', 'upload_image']);
+
+/**
+ * The Chrome tools a smoke run may use (fail closed: a tool not listed, e.g.
+ * one a new extension version adds, is denied until reviewed and added).
+ * Open item 33: check this list against the extension on the runner.
+ */
+const CHROME_ALLOWED = new Set([
+  'navigate',
+  'computer',
+  'read_page',
+  'find',
+  'form_input',
+  'get_page_text',
+  'tabs_context_mcp',
+  'tabs_create_mcp',
+  'tabs_close_mcp',
+  'browser_batch',
+  'read_console_messages',
+  'read_network_requests',
+  'resize_window',
+  'gif_creator',
+  'list_connected_browsers',
+  'select_browser',
+  'switch_browser',
+]);
+
+/** A Chrome tool's short name: lower-cased first, then the prefix stripped (so any casing of the prefix is recognized). */
+function chromeToolName(name) {
+  const lower = name.toLowerCase();
+  return lower.startsWith(CHROME_PREFIX) ? lower.slice(CHROME_PREFIX.length) : lower;
+}
+
+/**
+ * The origin `navigate` would reach: a scheme-less URL defaults to https
+ * (as the tool does), a path is resolved against the allowed origin. Null
+ * when it cannot be parsed (denied).
+ */
+function navigationOrigin(url, allowed) {
+  if (typeof url !== 'string' || !url.trim()) return null;
+  const u = url.trim();
+  try {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(u)) return new URL(u).origin;
+    if (u.startsWith('/') && !u.startsWith('//')) return new URL(u, allowed).origin;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(u) && !/^[^:/]+:\d/.test(u)) return null; // javascript:, data:, file: and the like
+    return new URL(`https://${u}`).origin;
+  } catch {
+    return null;
+  }
+}
+
+/** One Chrome tool call (also each item of a browser_batch). */
+function checkChrome(name, input, guard) {
+  if (typeof guard.origin !== 'string' || !guard.origin) return 'browser tools are not allowed in this phase';
+  if (CHROME_DENIED.has(name)) return `${name} is not allowed in a smoke run`;
+  if (!CHROME_ALLOWED.has(name)) return `the browser tool ${name} is not on the smoke run's allowlist`;
+  if (name === 'browser_batch') {
+    const actions = Array.isArray(input.actions) ? input.actions : null;
+    if (!actions) return 'browser_batch without actions';
+    for (const a of actions) {
+      if (!a || typeof a !== 'object' || typeof a.name !== 'string') return 'malformed browser_batch action';
+      const inner = chromeToolName(a.name);
+      if (inner === 'browser_batch') return 'browser_batch cannot be nested';
+      const why = checkChrome(inner, a.input && typeof a.input === 'object' ? a.input : {}, guard);
+      if (why) return why;
+    }
+    return null;
+  }
+  if (name === 'navigate') {
+    const url = input.url;
+    if (url === 'back' || url === 'forward') return null; // history of a tab that only ever went to the allowed origin
+    const origin = navigationOrigin(url, guard.origin);
+    if (!origin || origin.toLowerCase() !== String(guard.origin).toLowerCase()) return `navigate outside ${guard.origin} is not allowed`;
+  }
+  return null;
+}
+
 /**
  * The decision for one tool call: null to allow, or the reason to deny.
  * Throws only on a malformed guard configuration (the caller denies).
@@ -476,6 +562,7 @@ export function decide(input, guard, platform = process.platform) {
   if (NEVER.has(tool)) return `${input.tool_name} is never allowed`;
   if (tool === 'bash') return guard.bash === true ? checkBash(toolInput.command, guard, platform) : 'Bash is not allowed in this phase';
   if (FILE_TOOLS.has(tool)) return checkFileTool(tool, toolInput, guard, platform);
+  if (tool.startsWith(CHROME_PREFIX)) return checkChrome(chromeToolName(tool), toolInput, guard);
   return null;
 }
 

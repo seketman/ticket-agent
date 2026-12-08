@@ -341,3 +341,64 @@ describe('PreToolUse guard: the hook entry', () => {
     expect(r.stderr).toMatch(/guard error, denied/);
   });
 });
+
+describe('PreToolUse guard: Chrome tools in smoke runs (M3)', () => {
+  const smoke = { ...posix, bash: false, origin: 'https://localhost:3000' };
+  const chrome = (name: string, input: Record<string, unknown>, guard: Record<string, unknown> = smoke) => tool(`mcp__claude-in-chrome__${name}`, input, guard as typeof posix);
+
+  it('allows navigation on the allowed origin only (absolute, scheme-less, relative, case, history)', () => {
+    for (const url of ['https://localhost:3000/orders', 'HTTPS://LOCALHOST:3000', 'localhost:3000/a', '/orders?id=1', 'back', 'forward']) {
+      expect(chrome('navigate', { url })).toBeNull();
+    }
+    for (const url of ['https://example.com', 'example.com', 'http://localhost:3000', 'https://localhost:3001', '//example.com/x', 'javascript:alert(1)', 'data:text/html,x', 'file:///etc/passwd', '', 'https://localhost:3000@example.com']) {
+      expect(chrome('navigate', { url })).toMatch(/navigate outside/);
+    }
+    expect(chrome('navigate', {})).toMatch(/navigate outside/);
+  });
+
+  it('always denies page scripts and uploads; lets the other browser tools through', () => {
+    for (const name of ['javascript_tool', 'file_upload', 'upload_image']) expect(chrome(name, {})).toMatch(/not allowed in a smoke run/);
+    for (const name of ['computer', 'read_page', 'find', 'form_input', 'tabs_create_mcp', 'get_page_text']) expect(chrome(name, {})).toBeNull();
+  });
+
+  it('checks every action of a browser_batch, prefixed or not; nested or malformed batches are denied', () => {
+    expect(chrome('browser_batch', { actions: [{ name: 'computer', input: { action: 'screenshot' } }, { name: 'navigate', input: { url: '/x' } }] })).toBeNull();
+    expect(chrome('browser_batch', { actions: [{ name: 'computer', input: {} }, { name: 'navigate', input: { url: 'https://example.com' } }] })).toMatch(/navigate outside/);
+    expect(chrome('browser_batch', { actions: [{ name: 'mcp__claude-in-chrome__javascript_tool', input: {} }] })).toMatch(/javascript_tool/);
+    expect(chrome('browser_batch', { actions: [{ name: 'browser_batch', input: { actions: [] } }] })).toMatch(/nested/);
+    expect(chrome('browser_batch', { actions: [{ input: {} }] })).toMatch(/malformed/);
+    expect(chrome('browser_batch', {})).toMatch(/without actions/);
+  });
+
+  it('allows only the listed browser tools: an unknown or new tool is denied (fail closed), top level and in a batch', () => {
+    for (const name of ['evaluate_script', 'download_file', 'cookies_get', '']) expect(chrome(name, {})).toMatch(/not on the smoke run's allowlist/);
+    expect(chrome('browser_batch', { actions: [{ name: 'evaluate_script', input: {} }] })).toMatch(/allowlist/);
+  });
+
+  it('recognizes the prefix and the tool in any casing before checking (no bypass by case)', () => {
+    const upper = (name: string, input: Record<string, unknown>) => tool(`MCP__Claude-In-Chrome__${name}`, input, smoke as typeof posix);
+    expect(upper('JavaScript_Tool', {})).toMatch(/not allowed in a smoke run/);
+    expect(upper('Navigate', { url: 'https://example.com' })).toMatch(/navigate outside/);
+    expect(chrome('browser_batch', { actions: [{ name: 'MCP__CLAUDE-IN-CHROME__Upload_Image', input: {} }] })).toMatch(/not allowed in a smoke run/);
+    expect(chrome('browser_batch', { actions: [{ name: 'MCP__claude-in-chrome__NAVIGATE', input: { url: 'https://example.com' } }] })).toMatch(/navigate outside/);
+  });
+
+  it('denies every browser tool in a run without an allowed origin (every phase but smoke)', () => {
+    expect(chrome('computer', { action: 'screenshot' }, posix)).toMatch(/not allowed in this phase/);
+    expect(chrome('navigate', { url: 'https://localhost:3000' }, { ...posix, origin: null })).toMatch(/not allowed in this phase/);
+  });
+
+  it('through the hook entry: a cross-origin navigate exits 2, an allowed one 0', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'ta-guard-'));
+    dirs.push(root);
+    const env = { TICKET_AGENT_GUARD: JSON.stringify({ ...smoke, root }) };
+    const run = (url: string) =>
+      spawnSync(process.execPath, [GUARD_HOOK_SCRIPT], {
+        input: JSON.stringify({ tool_name: 'mcp__claude-in-chrome__navigate', tool_input: { url } }),
+        env: { PATH: process.env.PATH, ...env },
+        encoding: 'utf8',
+      }).status;
+    expect(run('https://example.com')).toBe(2);
+    expect(run('https://localhost:3000/a')).toBe(0);
+  });
+});

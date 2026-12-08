@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { Logger } from '../../logging/logger.js';
 import { excerpt } from '../../logging/redact.js';
 import type { ProcessResult, ProcessRunner } from '../../core/process.js';
-import { isInside } from '../../core/pathUtil.js';
+import { isInside, safeId } from '../../core/pathUtil.js';
 import { MINUTE_MS } from '../../core/time.js';
 import type { CloneTrust } from '../../storage/ticketStore.js';
 import { HALF_MADE_STDERR, NO_PUSH_URL, safeGit } from './agentClone.js';

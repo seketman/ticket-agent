@@ -36,7 +36,8 @@ export interface WorkItemSummary {
 export interface WorkItemDetail extends WorkItemSummary {
   description: string;
   acceptanceCriteria?: string;
-  parent?: WorkItemSummary;
+  /** The parent (user story), with its acceptance criteria when it has any. */
+  parent?: WorkItemSummary & { acceptanceCriteria?: string };
   attachments: Array<{ name: string; url: string }>;
   fields: Record<string, unknown>;
 }
@@ -161,16 +162,78 @@ export interface DesignSource {
 
 // ----------------------------------------------------------------- app runner
 
+/** One app process the runner started. */
+export interface AppProcessInfo {
+  name: string;
+  pid: number;
+}
+
+/** What `AppSession.stop()` found: every tree killed and every port free again, or not. */
+export interface AppStopReport {
+  /** True when every process ended and every configured port is free. */
+  ok: boolean;
+  /** Names of processes that did not end after the kill. */
+  stillRunning: string[];
+  /** Ports still accepting connections after the stop. */
+  busyPorts: number[];
+}
+
+/** Redacted output tails, per setup command and per start entry. */
+export interface AppOutput {
+  name: string;
+  kind: 'setup' | 'start';
+  /** Redacted tail of stdout and stderr. */
+  tail: string;
+}
+
+/** A running app, started by `AppRunner.start`. */
+export interface AppSession {
+  processes: AppProcessInfo[];
+  /** Entries whose process has ended, with the exit code (null when killed by a signal). */
+  exited(): Array<{ name: string; code: number | null }>;
+  /** Kills every process tree (always safe to call again) and checks the ports. */
+  stop(): Promise<AppStopReport>;
+  output(): AppOutput[];
+}
+
+/** Why `AppRunner.start` refused or failed; `step` maps to the ticket's block step. */
+export class AppStartError extends Error {
+  constructor(
+    message: string,
+    readonly step: 'app-setup' | 'app-start' | 'app-port-busy' | 'app-orphan',
+    readonly output: AppOutput[] = [],
+  ) {
+    super(message);
+    this.name = 'AppStartError';
+  }
+}
+
+export interface AppStartOptions {
+  /** Base environment of every process (the model environment). */
+  env: NodeJS.ProcessEnv;
+  /** Aborting (shutdown) stops everything started so far. */
+  signal?: AbortSignal;
+  /** Called with each process as soon as it is spawned, so its pid can be recorded. */
+  onSpawn?: (proc: AppProcessInfo) => void;
+}
+
+/**
+ * Starts the project app from a ticket's worktree (design: App runner (M3)):
+ * setup commands, then each start entry until healthy. Refuses when a port
+ * is busy; on any failure it stops what it started before throwing
+ * AppStartError.
+ */
 export interface AppRunner {
-  /** Starts every configured process from `workdir` and waits for health checks. */
-  start(workdir: string): Promise<void>;
-  healthy(): Promise<boolean>;
-  stop(): Promise<void>;
+  /** Ports the app uses (health URLs and extra ports). */
+  ports(): number[];
+  /** Ports that accept a connection now (someone listens). */
+  busyPorts(): Promise<number[]>;
+  start(worktree: string, options: AppStartOptions): Promise<AppSession>;
 }
 
 // ------------------------------------------------------------------- notifier
 
-export type NotificationKind = 'startup' | 'error' | 'blocked' | 'auth-expiry' | 'digest' | 'reassigned' | 'overlap' | 'review-clean';
+export type NotificationKind = 'startup' | 'error' | 'blocked' | 'auth-expiry' | 'digest' | 'reassigned' | 'overlap' | 'smoke-passed';
 
 export interface Notifier {
   notify(kind: NotificationKind, subject: string, body: string): Promise<void>;

@@ -1,9 +1,13 @@
+import path from 'node:path';
 import { excerpt } from '../logging/redact.js';
 import type { TestRun } from '../storage/ticketStore.js';
 import type { ProcessRunner } from './process.js';
 
 /** How much of a test command's output is kept (tail, redacted) for the review prompt, the record and the notice. */
 export const TEST_OUTPUT_CHARS = 3000;
+
+/** An absolute Windows path on a drive letter: `X:\...`. */
+const DRIVE_PATH = /^[A-Za-z]:\\/;
 
 /**
  * How a configured test command line is run: through the platform's command
@@ -13,7 +17,12 @@ export const TEST_OUTPUT_CHARS = 3000;
  */
 export function shellInvocation(line: string, platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): { command: string; args: string[]; verbatim: boolean } {
   if (platform === 'win32') {
-    const comspec = env.ComSpec ?? env.COMSPEC ?? 'cmd.exe';
+    // Drive-letter paths only (`X:\...`): a bare "cmd.exe" would be looked up in the cwd first, a worktree
+    // the model writes, and a rooted or UNC path could point anywhere.
+    const given = env.ComSpec ?? env.COMSPEC;
+    const root = env.SystemRoot ?? env.SYSTEMROOT;
+    const systemRoot = root && DRIVE_PATH.test(root) ? root : 'C:\\Windows';
+    const comspec = given && DRIVE_PATH.test(given) ? given : path.win32.join(systemRoot, 'System32', 'cmd.exe');
     if (/powershell|pwsh/i.test(comspec)) throw new Error('ComSpec points to PowerShell; test commands run through cmd.exe only.');
     return { command: comspec, args: ['/d', '/s', '/c', `"${line}"`], verbatim: true };
   }

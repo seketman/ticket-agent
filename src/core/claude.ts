@@ -76,6 +76,10 @@ export interface ClaudeRunRequest {
   allowShell?: boolean;
   /** The ticket branch the run works on: the guard denies switching away from it. */
   branch?: string;
+  /** Smoke runs (M3): `--chrome`, so the Claude in Chrome tools are available. */
+  chrome?: boolean;
+  /** The only origin a browser run may navigate to; the guard denies any other (and every Chrome tool without one). */
+  browserOrigin?: string;
 }
 
 export interface ClaudeRunResult {
@@ -229,6 +233,7 @@ export function buildClaudeArgs(
   if (req.jsonSchema) args.push('--json-schema', JSON.stringify(req.jsonSchema));
   if (req.resumeSessionId) args.push('--resume', req.resumeSessionId);
   if (req.model) args.push('--model', req.model);
+  if (req.chrome) args.push('--chrome');
   return args;
 }
 
@@ -284,6 +289,7 @@ export function guardConfig(req: ClaudeRunRequest, paths: ProtectedPaths, guard:
     remote: guard.remote ?? null,
     protected: [paths.dataRoot, ...(paths.configFile ? [paths.configFile] : []), ...credentials],
     home: guard.home ?? os.homedir(),
+    origin: req.browserOrigin ?? null,
   };
 }
 
@@ -384,6 +390,7 @@ export async function runClaude(
   assertCwdIsolated(req.cwd, paths, platform);
   assertRulePath(req.cwd);
   if (req.allowShell && !guard) throw new Error('Refusing a model run with the Bash tool and no guard hook.');
+  if (req.chrome && (!guard || !req.browserOrigin)) throw new Error('Refusing a browser run without the guard hook and an allowed origin.');
   const args = buildClaudeArgs(req, paths, platform, guard?.command);
   const env = guard ? { ...guard.env, [GUARD_ENV]: JSON.stringify(guardConfig(req, paths, guard, platform)) } : undefined;
   const res = await run(command, args, { input: req.prompt, cwd: req.cwd, timeoutMs: req.timeoutMs, ...(env ? { env } : {}) });

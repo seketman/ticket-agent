@@ -20,6 +20,15 @@ describe('test commands', () => {
     });
     expect(shellInvocation('npm test', 'linux')).toEqual({ command: '/bin/sh', args: ['-c', 'npm test'], verbatim: false });
     expect(() => shellInvocation('npm test', 'win32', { ComSpec: 'C:\\pwsh\\pwsh.exe' })).toThrow(/PowerShell/);
+    // Missing or relative ComSpec: the absolute System32 cmd.exe, never a bare name looked up in the (model-written) cwd.
+    expect(shellInvocation('npm test', 'win32', { SystemRoot: 'D:\\Win' }).command).toBe('D:\\Win\\System32\\cmd.exe');
+    expect(shellInvocation('npm test', 'win32', { ComSpec: 'cmd.exe', SystemRoot: 'C:\\Windows' }).command).toBe('C:\\Windows\\System32\\cmd.exe');
+    expect(shellInvocation('npm test', 'win32', { SystemRoot: 'Windows' }).command).toBe('C:\\Windows\\System32\\cmd.exe');
+    expect(shellInvocation('npm test', 'win32', {}).command).toBe('C:\\Windows\\System32\\cmd.exe');
+    // Only drive-letter paths: rooted, UNC and forward-slash forms fall back too.
+    for (const ComSpec of ['\\Windows\\System32\\cmd.exe', '\\\\server\\share\\cmd.exe', 'C:/Windows/System32/cmd.exe', 'C:cmd.exe']) {
+      expect(shellInvocation('npm test', 'win32', { ComSpec, SystemRoot: '\\\\server\\win' }).command).toBe('C:\\Windows\\System32\\cmd.exe');
+    }
   });
 
   it('runs each command in the worktree with the model env plus CI, bounded, and records pass, failure and timeout', async () => {

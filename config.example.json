@@ -44,15 +44,35 @@
     "adapter": "local",
     "subjectPrefix": "[Ticket Agent]"
   },
-  "agent": { "command": "claude", "runTimeoutMinutes": 30, "implementTimeoutMinutes": 90, "loginWarnDays": 3 },
+  "agent": { "command": "claude", "runTimeoutMinutes": 30, "implementTimeoutMinutes": 90, "smokeTimeoutMinutes": 45, "loginWarnDays": 3 },
   "design": { "adapter": "figma-mcp" },
   "app": {
-    "workdir": "<path>",
-    "start": [
-      { "name": "<backend>", "cmd": "<start command>", "healthUrl": "https://localhost:<port>/<health>" },
-      { "name": "<frontend>", "cmd": "<start command>", "healthUrl": "https://localhost:<port>" }
+    "setup": [
+      { "name": "<frontend>-packages", "cmd": "<install command>", "cwd": "<frontend dir in the repo>", "env": {}, "timeoutMinutes": 15 }
     ],
-    "smoke": { "baseUrl": "https://localhost:<port>", "chromeProfile": "<profile-dir>" }
+    "start": [
+      {
+        "name": "<backend>",
+        "cmd": "<start command>",
+        "cwd": "<backend dir in the repo>",
+        "env": { "ASPNETCORE_ENVIRONMENT": "<environment>", "ASPNETCORE_URLS": "https://localhost:<port>" },
+        "healthUrl": "https://localhost:<port>/<health>",
+        "startupTimeoutMinutes": 10
+      },
+      {
+        "name": "<frontend>",
+        "cmd": "<start command>",
+        "cwd": "<frontend dir in the repo>",
+        "env": { "SSL_CRT_FILE": "<path to the dev cert>", "SSL_KEY_FILE": "<path to the dev cert key>" },
+        "healthUrl": "https://localhost:<port>",
+        "startupTimeoutMinutes": 10,
+        "ports": []
+      }
+    ],
+    "smoke": {
+      "baseUrl": "https://localhost:<port>",
+      "screenshotDirs": ["<absolute dir where the Chrome extension saves screenshots>"]
+    }
   },
   "stack": {
     "summary": "<backend> + <frontend>",

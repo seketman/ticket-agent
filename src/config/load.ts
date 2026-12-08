@@ -75,6 +75,18 @@ export function findPlaceholders(raw: unknown): string[] {
   if (Array.isArray(tests) && tests.some((t) => typeof t === 'string' && PLACEHOLDER.test(t))) {
     problems.push('stack.testCommands: still contains placeholders; list the real commands (or none) in config.local.json');
   }
+  // M3: every string under `app` is read by the app runner or the smoke run.
+  const app = getPath(raw, ['app']);
+  const walk = (value: unknown, keys: string[]) => {
+    if (typeof value === 'string') {
+      if (PLACEHOLDER.test(value)) problems.push(`${keys.join('.')}: still a placeholder ("${value}"); set the real value in config.local.json`);
+    } else if (Array.isArray(value)) {
+      value.forEach((v, i) => walk(v, [...keys, String(i)]));
+    } else if (value !== null && typeof value === 'object') {
+      for (const [k, v] of Object.entries(value)) walk(v, [...keys, k]);
+    }
+  };
+  walk(app, ['app']);
   const terms = getPath(raw, ['forbiddenTerms']);
   if (Array.isArray(terms) && terms.some((t) => typeof t === 'string' && PLACEHOLDER.test(t))) {
     problems.push('forbiddenTerms: still contains placeholders; list the real terms in config.local.json');

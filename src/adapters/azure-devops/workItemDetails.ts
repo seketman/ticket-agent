@@ -11,6 +11,8 @@ interface WorkItemResponse {
 
 const PARENT_REL = 'System.LinkTypes.Hierarchy-Reverse';
 const ATTACHMENT_REL = 'AttachedFile';
+/** Acceptance criteria of the ticket and of its parent story: the smoke test checks them (M3). */
+const ACCEPTANCE_CRITERIA = 'Microsoft.VSTS.Common.AcceptanceCriteria';
 
 /**
  * Fields kept in `WorkItemDetail.fields`: the ones the analyze prompt and the
@@ -49,7 +51,8 @@ export class AzureDevOpsWorkItemDetailReader implements WorkItemDetailReader {
     let parentDescription: string | undefined;
     if (parentId !== undefined) {
       const p = await this.fetch(parentId, false);
-      parent = toSummary(this.cfg.organizationUrl, this.cfg.project, p.id, p.fields ?? {});
+      const parentCriteria = text(p.fields?.[ACCEPTANCE_CRITERIA]);
+      parent = { ...toSummary(this.cfg.organizationUrl, this.cfg.project, p.id, p.fields ?? {}), ...(parentCriteria ? { acceptanceCriteria: parentCriteria } : {}) };
       parentDescription = text(p.fields?.['System.Description']);
     }
     const fields: Record<string, unknown> = {};
@@ -58,7 +61,7 @@ export class AzureDevOpsWorkItemDetailReader implements WorkItemDetailReader {
     return {
       ...summary,
       description: text(f['System.Description']) ?? '',
-      acceptanceCriteria: text(f['Microsoft.VSTS.Common.AcceptanceCriteria']),
+      acceptanceCriteria: text(f[ACCEPTANCE_CRITERIA]),
       parent,
       attachments: relations
         .filter((r) => r.rel === ATTACHMENT_REL && r.url)

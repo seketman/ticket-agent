@@ -23,6 +23,14 @@ export function validRawConfig(): Record<string, any> {
   raw.codeHost.git.protectedRemotes = ['origin'];
   delete raw.codeHost.clone;
   raw.stack = { summary: 'TypeScript service', testCommands: ['npm test'] };
+  raw.app = {
+    setup: [{ name: 'web-packages', cmd: 'npm ci', cwd: 'web', env: {}, timeoutMinutes: 15 }],
+    start: [
+      { name: 'api', cmd: 'npm run api', cwd: '.', env: { APP_ENV: 'Development' }, healthUrl: 'https://localhost:5001/health', startupTimeoutMinutes: 10 },
+      { name: 'web', cmd: 'npm start', cwd: 'web', env: {}, healthUrl: 'https://localhost:3000', startupTimeoutMinutes: 10, ports: [] },
+    ],
+    smoke: { baseUrl: 'https://localhost:3000', screenshotDirs: [] },
+  };
   // M0 behavior by default (poll only); workflow tests switch to the local mailbox.
   raw.mailbox = { adapter: 'graph', tenantId: '<tenant>', appId: '<app>', subjectPrefix: '[Ticket Agent]', auth: { secretRef: 'dpapi:graph' } };
   return raw;
