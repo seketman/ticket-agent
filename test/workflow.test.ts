@@ -16,7 +16,7 @@ import { TicketWorkflow } from '../src/core/workflow.js';
 import { openDatabase } from '../src/storage/db.js';
 import { Inbox } from '../src/storage/inbox.js';
 import { TicketStore } from '../src/storage/ticketStore.js';
-import { silentLogger, validRawConfig, workItem } from './helpers/fixtures.js';
+import { AGENT_COMMAND, MISSING_AGENT_COMMAND, silentLogger, validRawConfig, workItem } from './helpers/fixtures.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -875,6 +875,7 @@ describe('buildWorker', () => {
     const local = (raw: any) => {
       raw.mailbox = { adapter: 'local', subjectPrefix: '[TA]' };
       raw.codeHost.clone = { url: 'https://example.com/r.git' };
+      raw.agent.command = AGENT_COMMAND;
     };
     expect((await build((raw) => (local(raw), (raw.sandbox = true)))).built).toBeDefined();
     await expect(build((raw) => (local(raw), (raw.sandbox = false)))).rejects.toThrow(/set "sandbox": true/);
@@ -885,6 +886,7 @@ describe('buildWorker', () => {
       raw.sandbox = true;
       raw.mailbox = { adapter: 'local', subjectPrefix: '[TA]' };
       raw.codeHost.clone = { url: 'https://example.com/r.git' };
+      raw.agent.command = AGENT_COMMAND;
     });
     expect(built!.heartbeat()).toMatchObject({ blockedCount: 0, deadLetterCount: 0 });
     db.close();
@@ -899,9 +901,10 @@ describe('buildWorker', () => {
       raw.sandbox = true;
       raw.mailbox = { adapter: 'local', subjectPrefix: '[TA]' };
       raw.codeHost.clone = { url: 'https://example.com/r.git' };
+      raw.agent.command = AGENT_COMMAND;
     };
     expect((await build(local)).built).toBeDefined();
     await expect(build((raw) => (local(raw), (raw.codeHost.clone.reference = '/no/such/dir')))).rejects.toThrow(/not a directory/);
-    await expect(build((raw) => (local(raw), (raw.agent = { command: '/no/such/claude' })))).rejects.toThrow(/does not exist/);
+    await expect(build((raw) => (local(raw), (raw.agent.command = MISSING_AGENT_COMMAND)))).rejects.toThrow(/does not exist/);
   });
 });

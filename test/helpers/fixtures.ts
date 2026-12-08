@@ -36,6 +36,16 @@ export function validRawConfig(): Record<string, any> {
   return raw;
 }
 
+/**
+ * An agent.command that passes the startup check on this platform. Windows requires the full
+ * path of an existing .exe, so there the Node binary stands in (the tests never spawn it: their
+ * runner is scripted); elsewhere "claude" is looked up on PATH and need not exist.
+ */
+export const AGENT_COMMAND = process.platform === 'win32' ? process.execPath : 'claude';
+
+/** An agent.command that is well formed on this platform but does not exist. */
+export const MISSING_AGENT_COMMAND = process.platform === 'win32' ? 'C:\\no\\such\\claude.exe' : '/no/such/claude';
+
 export function silentLogger(): Logger & { lines: Array<{ level: string; event: string; data?: unknown }> } {
   const lines: Array<{ level: string; event: string; data?: unknown }> = [];
   const push = (level: string) => (event: string, data?: unknown) => lines.push({ level, event, data });

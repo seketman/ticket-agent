@@ -250,6 +250,11 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     writeFileSync(path.join(shotsDir, 'old.png'), PNG);
     const lastWeek = new Date(Date.now() - 7 * 24 * 3_600_000);
     utimesSync(path.join(shotsDir, 'old.png'), lastWeek, lastWeek);
+    // A real image outside the allowed dirs (a path like /etc/hosts would be 'missing' on Windows).
+    const elsewhere = mkdtempSync(path.join(tmpdir(), 'ta-elsewhere-'));
+    dirs.push(elsewhere);
+    const outside = path.join(elsewhere, 'outside.png');
+    writeFileSync(outside, PNG);
     const h = await harness({
       screenshotDirs: [shotsDir],
       detail: { acceptanceCriteria: 'Filter by date', parent: { ...workItem(70), type: 'User Story', acceptanceCriteria: 'Sends a weekly email' } },
@@ -257,7 +262,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
         () => {
           // Taken during the run; an image that was already in the dir is not this run's.
           writeFileSync(path.join(shotsDir, 'one.png'), PNG);
-          return ok(passed([{ path: path.join(shotsDir, 'one.png'), criterionId: 'T1', caption: 'filtered' }, { path: '/etc/hosts', criterionId: null, caption: 'x' }, { path: path.join(shotsDir, 'old.png'), criterionId: null, caption: 'y' }]));
+          return ok(passed([{ path: path.join(shotsDir, 'one.png'), criterionId: 'T1', caption: 'filtered' }, { path: outside, criterionId: null, caption: 'x' }, { path: path.join(shotsDir, 'old.png'), criterionId: null, caption: 'y' }]));
         },
       ],
     });
@@ -292,7 +297,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     expect(readFileSync(path.join(art, 'shot-01.png'))).toEqual(PNG);
     expect(JSON.parse(readFileSync(path.join(art, 'result.json'), 'utf8'))).toMatchObject({ verdict: 'passed', n: 1 });
     expect(JSON.parse(readFileSync(path.join(art, 'screenshots.json'), 'utf8')).skipped).toEqual([
-      { from: '/etc/hosts', reason: 'outside-allowed-dirs' },
+      { from: outside, reason: 'outside-allowed-dirs' },
       { from: path.join(shotsDir, 'old.png'), reason: 'older-than-run' },
     ]);
     // The recorded app process is forgotten after a verified stop.

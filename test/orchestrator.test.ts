@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { platform, tmpdir } from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -21,7 +21,7 @@ import {
 import { openDatabase } from '../src/storage/db.js';
 import { Inbox } from '../src/storage/inbox.js';
 import { TicketStore } from '../src/storage/ticketStore.js';
-import { silentLogger, validRawConfig, workItem } from './helpers/fixtures.js';
+import { AGENT_COMMAND, silentLogger, validRawConfig, workItem } from './helpers/fixtures.js';
 
 // Handles closed and temp dirs removed after each test, so the suite also runs on Windows (EBUSY).
 const handles: DatabaseSync[] = [];
@@ -166,6 +166,7 @@ describe('startOrchestrator', () => {
     const { config, baseDir, deps, paths } = setup((raw) => {
       raw.mailbox = { adapter: 'local', subjectPrefix: '[TA]' };
       raw.codeHost.clone = { url: 'https://host.example/r.git' };
+      raw.agent.command = AGENT_COMMAND;
     });
     const fields = Object.values(config.workItems.fields).map((referenceName) => ({ referenceName }));
     deps.fetchFn = (async (input: string | URL | Request) => {
@@ -175,7 +176,7 @@ describe('startOrchestrator', () => {
       return json({ workItems: [] });
     }) as typeof fetch;
     deps.run = (async (command: string) => {
-      if (command === 'claude') throw new Error('"claude" was not found on PATH');
+      if (command === config.agent.command) throw new Error('"claude" was not found on PATH');
       return { code: 0, stdout: config.owner.githubAccount, stderr: '' };
     }) as typeof deps.run;
     await expect(startOrchestrator(config, baseDir, deps)).rejects.toThrow(/auth status" could not be run/);
@@ -218,6 +219,7 @@ describe('startOrchestrator', () => {
     const { config, baseDir, deps, paths } = setup((raw) => {
       raw.mailbox = { adapter: 'local', subjectPrefix: '[TA]' };
       raw.codeHost.clone = { url: 'https://host.example/r.git' };
+      raw.agent.command = AGENT_COMMAND;
     });
     const fields = Object.values(config.workItems.fields).map((referenceName) => ({ referenceName }));
     deps.fetchFn = (async (input: string | URL | Request) => {
@@ -227,7 +229,7 @@ describe('startOrchestrator', () => {
       return json({ workItems: [] });
     }) as typeof fetch;
     deps.run = (async (command: string) => {
-      if (command === 'claude') return { code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', loginExpiresAt: '2099-01-01T00:00:00Z' }), stderr: '' };
+      if (command === config.agent.command) return { code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', loginExpiresAt: '2099-01-01T00:00:00Z' }), stderr: '' };
       return { code: 0, stdout: config.owner.githubAccount, stderr: '' };
     }) as typeof deps.run;
     const db = track(openDatabase(paths.stateDb));
@@ -252,21 +254,25 @@ describe('startOrchestrator', () => {
     expect(() => assertScreenshotDirs(['/home/dev/shots'], paths, 'linux')).not.toThrow();
     for (const d of ['/agent/data/x', '/agent', '/home/dev/.ssh', '/']) expect(() => assertScreenshotDirs([d], paths, 'linux')).toThrow(StartupError);
     expect(() => assertScreenshotDirs(['C:\\Agent\\Data\\shots'], { dataRoot: 'C:\\agent\\data', credentials: [] }, 'win32')).toThrow(/overlaps/);
-    // A symlink that leads into data/ (or a credential dir) is that path.
+    // A symlink that leads into data/ (or a credential dir) is that path. This part touches the
+    // real filesystem, so it runs with the real platform. On Windows a directory junction stands
+    // in for the symlink: it needs no privilege and resolves the same way.
+    const plat = platform();
+    const link = (target: string, at: string) => symlinkSync(target, at, plat === 'win32' ? 'junction' : 'dir');
     const base = mkdtempSync(path.join(tmpdir(), 'ta-shotdirs-'));
     dirs.push(base);
     const data = path.join(base, 'data');
     const cred = path.join(base, 'cred');
     mkdirSync(path.join(data, 'artifacts'), { recursive: true });
     mkdirSync(cred);
-    symlinkSync(path.join(data, 'artifacts'), path.join(base, 'shots'));
-    symlinkSync(cred, path.join(base, 'shots2'));
+    link(path.join(data, 'artifacts'), path.join(base, 'shots'));
+    link(cred, path.join(base, 'shots2'));
     const real = { dataRoot: data, credentials: [cred] };
-    expect(() => assertScreenshotDirs([path.join(base, 'shots')], real, 'linux')).toThrow(/overlaps/);
-    expect(() => assertScreenshotDirs([path.join(base, 'shots2')], real, 'linux')).toThrow(/overlaps/);
+    expect(() => assertScreenshotDirs([path.join(base, 'shots')], real, plat)).toThrow(/overlaps/);
+    expect(() => assertScreenshotDirs([path.join(base, 'shots2')], real, plat)).toThrow(/overlaps/);
     // And a protected path given through a symlink is compared in real form too.
-    symlinkSync(data, path.join(base, 'data-link'));
-    expect(() => assertScreenshotDirs([path.join(data, 'x')], { dataRoot: path.join(base, 'data-link'), credentials: [] }, 'linux')).toThrow(/overlaps/);
+    link(data, path.join(base, 'data-link'));
+    expect(() => assertScreenshotDirs([path.join(data, 'x')], { dataRoot: path.join(base, 'data-link'), credentials: [] }, plat)).toThrow(/overlaps/);
   });
 
   it('hands out again, at startup, events a crashed run had claimed', async () => {
