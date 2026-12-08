@@ -3,6 +3,21 @@
   "version": "0.1.0",
   "private": true,
   "description": "Always-on agent that works the work items assigned to one developer.",
+  "license": "MIT",
+  "author": "Diego Demarziani",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/seketman/ticket-agent.git"
+  },
+  "keywords": [
+    "claude-code",
+    "ai-agent",
+    "azure-devops",
+    "developer-productivity",
+    "automation",
+    "code-review",
+    "smoke-testing"
+  ],
   "type": "module",
   "engines": {
     "node": ">=22.13"

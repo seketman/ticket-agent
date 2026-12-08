@@ -138,3 +138,7 @@ The hooks only run once installed: `npm install` installs them through the `prep
 - `core.hooksPath` was already set to something else (another hook manager): `prepare` leaves it alone and says so.
 
 In either case run `npm run hooks:install`, which replaces any existing `core.hooksPath` and prints the value it replaced. `check` and `start` log a `hooks.not-installed` warning while the hooks are inactive in a git checkout of this package; they never fail because of it.
+
+## License
+
+[MIT](LICENSE)
