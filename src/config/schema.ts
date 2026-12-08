@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { BRANCH_PATTERN } from '../adapters/git/worktrees.js';
 import { SEVERITIES } from '../core/workPhases.js';
+import { DEFAULT_LOC_EXCLUDE_PATTERNS, DEFAULT_TEST_PATH_PATTERNS } from '../core/metrics.js';
 
 /**
  * Config schema. Unknown keys fail validation (a typo such as "sandbx" is not
@@ -287,6 +288,12 @@ export type AppConfig = z.infer<typeof app>;
 
 export type HeartbeatConfig = z.infer<typeof heartbeatEnabled>;
 
+/** A ticket-metrics glob: no negation ("!..."), which the minimal dialect does not support. */
+const locGlob = z
+  .string()
+  .min(1)
+  .refine((g) => !g.startsWith('!'), { message: 'negated globs ("!...") are not supported; list the paths to match instead' });
+
 const timeRange = z
   .object({ start: hhmm, end: hhmm })
   .refine((r) => r.start < r.end, { message: 'start must be before end (overnight ranges are not supported)' });
@@ -385,7 +392,18 @@ export const configSchema = z
     agent: agent.prefault({}),
     design: z.object({ adapter: z.literal('figma-mcp') }),
     app,
-    stack: z.object({ summary: z.string(), testCommands: z.array(z.string()) }),
+    stack: z.object({
+      summary: z.string(),
+      testCommands: z.array(z.string()),
+      /**
+       * Globs that mark a changed file as a test file in the ticket metrics (lines of code split
+       * into prod and test). `**` any path, `*` any run within one segment, `?` one character; a
+       * glob without "/" matches the file name in any directory; case-sensitive.
+       */
+      testPathPatterns: z.array(locGlob).default(() => [...DEFAULT_TEST_PATH_PATTERNS]),
+      /** Globs of changed files left out of the ticket metrics' lines and file count (lock files by default). Same dialect. */
+      locExcludePatterns: z.array(locGlob).default(() => [...DEFAULT_LOC_EXCLUDE_PATTERNS]),
+    }),
     polling: z.object({ intervalSeconds: z.number().int().min(30).max(3600) }),
     schedule: z.object({
       runWindow: z.object({ days: z.array(day).min(1) }).and(timeRange),
@@ -395,10 +413,11 @@ export const configSchema = z
       /** Reserved (still accepted): the Claude login is checked at startup and every 24 h instead. */
       authCheckAt: hhmm,
       digestAt: hhmm,
-      workDays: z.array(day).min(1),
-      workBlocks: z.array(timeRange).min(1),
+      // Used only by the time-slot planner, retired for this profile: optional, still validated when present.
+      workDays: z.array(day).min(1).optional(),
+      workBlocks: z.array(timeRange).min(1).optional(),
       holidays: z.array(isoDate),
-      slotGranularityMinutes: z.number().int().min(1).max(240),
+      slotGranularityMinutes: z.number().int().min(1).max(240).optional(),
     }),
     auth: z.object({ expiryWarnDays: z.number().int().min(0) }),
     /** Outbound liveness status for the owner. Omitted means disabled. */
@@ -417,6 +436,8 @@ export const configSchema = z
       reviewBlockingSeverity: z.enum(SEVERITIES).default('major'),
       /** Upper bound for each `stack.testCommands` entry run by the review phase, in minutes. */
       testTimeoutMinutes: z.number().int().min(1).max(240).default(20),
+      /** Completed tickets whose metrics the analyze prompt gets to calibrate its estimate; 0 disables. */
+      calibrationTickets: z.number().int().min(0).max(50).default(10),
       maxTurns: z.object({
         analyze: z.number().int().min(1),
         implement: z.number().int().min(1),

@@ -70,14 +70,15 @@ export function isAuthFailure(err: unknown): boolean {
 /** Full read side, needed from M1 on (analysis, reassignment checks). */
 export interface WorkItemDetailReader {
   getWorkItem(id: number): Promise<WorkItemDetail>;
-  getRange(id: number): Promise<TimeRange | null>;
 }
 
 /** Write side. Orchestrator-only; the model never holds these permissions. */
 export interface WorkItemWriter {
   setState(id: number, state: string): Promise<void>;
-  writeEstimate(id: number, hours: number, range: TimeRange): Promise<void>;
-  writeRange(id: number, range: TimeRange): Promise<void>;
+  /** At APPROVE: Original Estimate and Start Date (ISO 8601 UTC, the approval time). No Finish Date. */
+  writeEstimate(id: number, hours: number, startDate: string): Promise<void>;
+  /** At completion: Finish Date (ISO 8601 UTC). */
+  writeFinishDate(id: number, finishDate: string): Promise<void>;
   logCompletedWork(id: number, hours: number, range: TimeRange): Promise<void>;
   addComment(id: number, markdown: string): Promise<void>;
 }

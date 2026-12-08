@@ -25,18 +25,13 @@ export class AzureDevOpsWorkItemWriter implements WorkItemWriter {
     return this.patch(id, [field('System.State', state)]);
   }
 
-  writeEstimate(id: number, hours: number, range: TimeRange): Promise<void> {
+  writeEstimate(id: number, hours: number, startDate: string): Promise<void> {
     const f = this.cfg.fields;
-    return this.patch(id, [
-      field(f.originalEstimate, hours),
-      field(f.startDate, range.start),
-      field(f.finishDate, range.finish),
-    ]);
+    return this.patch(id, [field(f.originalEstimate, hours), field(f.startDate, startDate)]);
   }
 
-  writeRange(id: number, range: TimeRange): Promise<void> {
-    const f = this.cfg.fields;
-    return this.patch(id, [field(f.startDate, range.start), field(f.finishDate, range.finish)]);
+  writeFinishDate(id: number, finishDate: string): Promise<void> {
+    return this.patch(id, [field(this.cfg.fields.finishDate, finishDate)]);
   }
 
   logCompletedWork(id: number, hours: number, range: TimeRange): Promise<void> {

@@ -100,7 +100,6 @@ async function harness(opts: Options = {}) {
   const assignees = new Map<number, string>();
   const reader = {
     getWorkItem: async (id: number): Promise<WorkItemDetail> => ({ ...workItem(id, { assignedTo: assignees.get(id) ?? OWNER }), description: 'desc', attachments: [], fields: {} }),
-    getRange: async () => null,
   };
 
   const workspace = path.join(root, 'workspace', 'h');

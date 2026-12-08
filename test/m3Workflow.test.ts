@@ -17,6 +17,7 @@ import { Worker } from '../src/core/worker.js';
 import { TicketWorkflow } from '../src/core/workflow.js';
 import { openDatabase } from '../src/storage/db.js';
 import { Inbox } from '../src/storage/inbox.js';
+import { MetricsStore } from '../src/storage/metricsStore.js';
 import { TicketStore } from '../src/storage/ticketStore.js';
 import { silentLogger, validRawConfig, workItem } from './helpers/fixtures.js';
 
@@ -109,6 +110,12 @@ interface Options {
   reviews?: Array<Array<{ severity: string; file: string; line: number | null; summary: string }>>;
   /** The fix run returns without committing anything. */
   fixLeavesNoCommit?: boolean;
+  /** Files the implement run commits (default: feature.txt). */
+  implementFiles?: string[];
+  /** Finish Date writes that fail before one succeeds. */
+  failFinishDate?: number;
+  /** A moving clock: each reading advances it by this many ms (default: fixed at MONDAY_10). */
+  clockStepMs?: number;
 }
 
 async function harness(opts: Options = {}) {
@@ -129,7 +136,8 @@ async function harness(opts: Options = {}) {
   raw.app.smoke.screenshotDirs = opts.screenshotDirs ?? [];
   const config = parseConfig(raw);
   const db = openDatabase(':memory:');
-  const clock = () => MONDAY_10;
+  let tick = 0;
+  const clock = () => (opts.clockStepMs ? new Date(MONDAY_10.getTime() + opts.clockStepMs * tick++) : MONDAY_10);
   const inbox = new Inbox(db, clock, 3);
   const faults = { crashOn: {} as Record<string, number[]> };
   const enqueued: Record<string, number> = {};
@@ -143,14 +151,26 @@ async function harness(opts: Options = {}) {
   });
   const store = new TicketStore(db, clock);
   const logger = silentLogger();
-  const writer = new SandboxWorkItemWriter(db, logger, clock);
+  const sandboxWriter = new SandboxWorkItemWriter(db, logger, clock);
+  let failFinishDate = opts.failFinishDate ?? 0;
+  /** Every Finish Date the workflow tried to write, failed or not. */
+  const finishDateAttempts: string[] = [];
+  const writer = Object.assign(Object.create(sandboxWriter) as SandboxWorkItemWriter, {
+    writeFinishDate: async (id: number, finishDate: string) => {
+      finishDateAttempts.push(finishDate);
+      if (failFinishDate > 0) {
+        failFinishDate--;
+        throw new Error('tracker refused the write');
+      }
+      await sandboxWriter.writeFinishDate(id, finishDate);
+    },
+  });
   const mailPaths = localMailboxPaths(path.join(root, 'data'));
   const mailbox = new LocalMailbox(mailPaths, OWNER, logger, clock);
   const notes: Array<{ kind: string; subject: string; body: string }> = [];
   const notifier = { notify: async (kind: string, subject: string, body: string) => void notes.push({ kind, subject, body }) };
   const reader = {
     getWorkItem: async (id: number): Promise<WorkItemDetail> => ({ ...workItem(id), description: 'desc', attachments: [], fields: {}, ...opts.detail }),
-    getRange: async () => null,
   };
   const workspace = path.join(root, 'workspace', 'h');
   const cloneDir = path.join(workspace, 'clone');
@@ -167,7 +187,7 @@ async function harness(opts: Options = {}) {
     if (req.prompt.startsWith('You are analyzing')) return ok(analysis);
     if (req.prompt.startsWith('You are implementing')) {
       count.implement++;
-      modelCommits(req.cwd, 'feature.txt');
+      for (const file of opts.implementFiles ?? ['feature.txt']) modelCommits(req.cwd, file);
       return ok({ summary: 'Implemented', unresolved: [] });
     }
     if (req.prompt.startsWith('You are fixing')) {
@@ -230,7 +250,7 @@ async function harness(opts: Options = {}) {
   });
   const reply = (id: number, text: string, gate?: 'estimate' | 'block') => {
     const g = store.openGateForTicket(String(id), gate)!;
-    writeLocalReply(mailPaths, { gateMessageId: g.gateMessageId!, conversationId: g.conversationId!, subject: g.subject! }, OWNER, text, MONDAY_10);
+    writeLocalReply(mailPaths, { gateMessageId: g.gateMessageId!, conversationId: g.conversationId!, subject: g.subject! }, OWNER, text, clock());
   };
   const drain = async (ticks = 8) => {
     for (let i = 0; i < ticks; i++) await worker.tick();
@@ -243,7 +263,7 @@ async function harness(opts: Options = {}) {
   };
   const phases = () => (db.prepare('SELECT phase FROM runs ORDER BY id').all() as Array<{ phase: string }>).map((r) => r.phase);
   const events = () => logger.lines.map((l) => l.event);
-  return { guard, shutdown, work, smokeDeps, root, cloneDir, workspace, config, db, inbox, store, worker, workflow, logger, notes, runs, count, faults, app, artifactsRoot, reply, drain, approve, phases, events };
+  return { finishDateAttempts, writer: sandboxWriter, guard, shutdown, work, smokeDeps, root, cloneDir, workspace, config, db, inbox, store, worker, workflow, logger, notes, runs, count, faults, app, artifactsRoot, reply, drain, approve, phases, events };
 }
 
 describe('M3 workflow: smoke test after a clean review (real git, scripted model and app)', () => {
@@ -775,5 +795,81 @@ describe('M3 workflow: a moved HEAD is reviewed again before the smoke', () => {
     expect(h.events()).toContain('smoke.not-reviewed');
     expect(h.phases()).toEqual(['analyze', 'implement', 'review', 'review', 'smoke']);
     expect(h.store.get('23')!.state).toBe('SMOKE_PASSED');
+  });
+});
+
+describe('M3 workflow: completion at SMOKE_PASSED (Finish Date and ticket metrics)', () => {
+  it('writes the Finish Date (the completion time) after the approval writes, and records the metrics with LOC split into prod and test', async () => {
+    const h = await harness({ smokes: [passed()], implementFiles: ['feature.txt', 'feature.test.txt', 'package-lock.json'] });
+    await h.approve(31);
+    expect(h.store.get('31')!.state).toBe('SMOKE_PASSED');
+    expect(h.writer.list('31').map((w) => [w.operation, w.payload])).toEqual([
+      ['setState', { state: 'Active' }],
+      ['writeEstimate', { hours: 2, startDate: MONDAY_10.toISOString() }],
+      ['writeFinishDate', { finishDate: MONDAY_10.toISOString() }],
+    ]);
+    expect(h.store.get('31')!.work.completedAt).toBe(MONDAY_10.toISOString());
+    const m = new MetricsStore(h.db).get('31')!;
+    expect(m).toMatchObject({ ticketId: '31', title: 'Item 31', estimateHours: 2, completedAt: MONDAY_10.toISOString(), startedAt: MONDAY_10.toISOString() });
+    // The lock file is left out of both the lines and the files.
+    expect(m.loc).toEqual({ prodAdded: 1, prodDeleted: 0, testAdded: 1, testDeleted: 0, filesChanged: 2 });
+    expect(h.events()).toContain('metrics.recorded');
+  });
+
+  it('with a moving clock, the durations come from the recorded runs and gates: every phase non-zero, and consistent with each other', async () => {
+    const h = await harness({ smokes: [passed()], clockStepMs: 1000 });
+    await h.approve(35);
+    expect(h.store.get('35')!.state).toBe('SMOKE_PASSED');
+    const m = new MetricsStore(h.db).get('35')!;
+    const runs = h.db.prepare("SELECT phase, started_at, finished_at FROM runs WHERE ticket_id = '35'").all() as Array<{ phase: string; started_at: string; finished_at: string }>;
+    const ms = (phase: string) => runs.filter((r) => r.phase === phase).reduce((s, r) => s + Date.parse(r.finished_at) - Date.parse(r.started_at), 0);
+    expect(m.analyzeMs).toBe(ms('analyze'));
+    expect(m.smokeMs).toBe(ms('smoke'));
+    expect(m.implementLoopMs).toBe(ms('implement') + ms('review'));
+    const gate = h.db.prepare("SELECT sent_at, consumed_at FROM approvals WHERE ticket_id = '35' AND gate = 'estimate'").get() as { sent_at: string; consumed_at: string };
+    expect(m.gateWaitMs).toBe(Date.parse(gate.consumed_at) - Date.parse(gate.sent_at));
+    for (const v of [m.elapsedMs, m.analyzeMs, m.gateWaitMs, m.implementLoopMs, m.implementWindowMs, m.smokeMs]) expect(v).toBeGreaterThan(0);
+    expect(m.elapsedMs).toBe(Date.parse(m.completedAt) - Date.parse(m.startedAt!));
+    expect(m.implementWindowMs!).toBeGreaterThanOrEqual(m.implementLoopMs!);
+    expect(m.elapsedMs!).toBeGreaterThan(m.analyzeMs! + m.gateWaitMs! + m.implementWindowMs! + m.smokeMs! - 1);
+  });
+
+  it('a diff that cannot be read leaves the line counts null and the ticket still passes', async () => {
+    const h = await harness({ smokes: [passed()] });
+    h.work.worktrees.numstat = async () => {
+      throw new Error('git diff failed');
+    };
+    await h.approve(32);
+    expect(h.store.get('32')!.state).toBe('SMOKE_PASSED');
+    expect(new MetricsStore(h.db).get('32')).toMatchObject({ loc: null, estimateHours: 2 });
+    expect(h.logger.lines.find((l) => l.event === 'metrics.loc-failed')!.level).toBe('warn');
+    expect(h.notes.map((x) => x.kind)).toEqual(['smoke-passed']);
+  });
+
+  it('a metrics store that cannot be written is logged as a warning and never breaks the workflow', async () => {
+    const h = await harness({ smokes: [passed()] });
+    h.db.exec('DROP TABLE ticket_metrics');
+    await h.approve(33);
+    expect(h.store.get('33')!.state).toBe('SMOKE_PASSED');
+    expect(h.logger.lines.find((l) => l.event === 'metrics.failed')!.level).toBe('warn');
+    expect(h.events()).not.toContain('event.failed');
+    expect(h.writer.list('33').map((w) => w.operation)).toContain('writeFinishDate');
+  });
+
+  it('a failed Finish Date write fails the event; the replay, later on the clock, reuses the stored verdict and writes the same date', async () => {
+    const h = await harness({ smokes: [passed()], failFinishDate: 1, clockStepMs: 1000 });
+    await h.approve(34);
+    expect(h.store.get('34')!.state).toBe('SMOKE_PASSED');
+    expect(h.count.smoke).toBe(1);
+    expect(h.events()).toEqual(expect.arrayContaining(['event.failed', 'smoke.reused']));
+    const completedAt = h.store.get('34')!.work.completedAt!;
+    // Two attempts, the second one seconds later on the moving clock, with the same date.
+    expect(h.finishDateAttempts).toEqual([completedAt, completedAt]);
+    const failedAt = h.logger.lines.findIndex((l) => l.event === 'event.failed');
+    expect(failedAt).toBeGreaterThan(-1);
+    expect(h.writer.list('34').filter((w) => w.operation === 'writeFinishDate').map((w) => w.payload)).toEqual([{ finishDate: completedAt }]);
+    expect(Date.parse(h.writer.list('34').find((w) => w.operation === 'writeFinishDate')!.recordedAt)).toBeGreaterThan(Date.parse(completedAt));
+    expect(new MetricsStore(h.db).get('34')!.completedAt).toBe(completedAt);
+    expect(h.notes.map((x) => x.kind)).toEqual(['smoke-passed']);
   });
 });

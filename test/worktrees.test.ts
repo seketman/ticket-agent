@@ -89,6 +89,22 @@ describe('ticket worktrees', () => {
     expect(diff.truncated).toBe(false);
   });
 
+  it('numstat: one NUL-separated record per changed file against the base, renames as delete + add, binaries as "-"', async () => {
+    const s = await setup();
+    const dir = await s.wt.ensure('43', 'reqs/43_x', s.base);
+    mkdirSync(path.join(dir, 'src'));
+    commit(dir, 'src/grid.ts', 'a\nb\nc\n');
+    commit(dir, 'src/grid.test.ts', 'it\n');
+    writeFileSync(path.join(dir, 'logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2, 0]));
+    git(dir, 'add', 'logo.png');
+    git(dir, 'mv', 'a.txt', 'renamed "quoted" é.txt');
+    git(dir, 'commit', '-qm', 'binary and rename');
+    const out = await s.wt.numstat(dir, s.base);
+    expect(out.split('\0').filter(Boolean).sort()).toEqual(
+      ['-\t-\tlogo.png', '0\t1\ta.txt', '1\t0\trenamed "quoted" é.txt', '1\t0\tsrc/grid.test.ts', '3\t0\tsrc/grid.ts'].sort(),
+    );
+  });
+
   it('recreates a broken worktree inside its directory, keeping the branch and its commits', async () => {
     const s = await setup();
     const dir = await s.wt.ensure('5', 'reqs/5_y', s.base);

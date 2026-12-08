@@ -15,6 +15,7 @@ import { abortableRunner } from '../src/orchestrator.js';
 import { TicketWorkflow } from '../src/core/workflow.js';
 import { openDatabase } from '../src/storage/db.js';
 import { Inbox } from '../src/storage/inbox.js';
+import { MetricsStore } from '../src/storage/metricsStore.js';
 import { TicketStore } from '../src/storage/ticketStore.js';
 import { AGENT_COMMAND, MISSING_AGENT_COMMAND, silentLogger, validRawConfig, workItem } from './helpers/fixtures.js';
 
@@ -34,6 +35,7 @@ interface HarnessOptions {
   maxAttempts?: number;
   failSends?: number;
   maxAnswerRounds?: number;
+  calibrationTickets?: number;
   /** Replaces the scripted model runs. */
   runModel?: (req: ClaudeRunRequest) => Promise<ClaudeRunResult>;
   stopTimeoutMs?: number;
@@ -44,6 +46,7 @@ function harness(opts: HarnessOptions = {}) {
   const raw = validRawConfig();
   raw.sandbox = true;
   if (opts.maxAnswerRounds) raw.workflow.maxAnswerRounds = opts.maxAnswerRounds;
+  if (opts.calibrationTickets !== undefined) raw.workflow.calibrationTickets = opts.calibrationTickets;
   /** Fault switches a test flips mid-flow. */
   const faults = { notify: false, listRepliesFor: null as string | null, crashAfterEstimateWrites: 0, failSetState: 0, crashAfterSend: 0 };
   const config = parseConfig(raw);
@@ -115,7 +118,6 @@ function harness(opts: HarnessOptions = {}) {
       attachments: [],
       fields: {},
     }),
-    getRange: async () => null,
   };
   const runs: ClaudeRunRequest[] = [];
   const results: Array<() => ClaudeRunResult> = [];
@@ -186,7 +188,7 @@ function ok(a: unknown, sessionId = 's-1'): ClaudeRunResult {
 }
 
 describe('M1 workflow (sandbox, local mailbox)', () => {
-  it('new assignment → analysis → proposed range → Gate 1 email; APPROVE → Active + estimate recorded, IMPLEMENTING', async () => {
+  it('new assignment → analysis → Gate 1 email with the estimate in hours, no range; APPROVE → Active, estimate + Start Date (approval time), no Finish Date, IMPLEMENTING', async () => {
     const h = harness();
     h.inbox.recordNewAssignment(workItem(42));
     await h.worker.tick();
@@ -196,35 +198,104 @@ describe('M1 workflow (sandbox, local mailbox)', () => {
     expect(h.runs[0]).toMatchObject({ cwd: '/work/agent-clone', allowedTools: ['Read', 'Grep', 'Glob'] });
     expect(h.runs[0]!.prompt).toContain('upstream/develop @ abcdef123456');
     expect(h.syncs()).toBe(1);
-    expect(h.store.slot('42')).toMatchObject({ status: 'proposed', start: '2026-01-05T10:00:00.000Z', finish: '2026-01-05T12:00:00.000Z' });
+    expect(h.store.slot('42')).toBeNull(); // no range is planned at Gate 1
     expect(h.sent).toHaveLength(1);
     expect(h.sent[0]!.subject).toBe('[Ticket Agent] #42 Estimate — Item 42 [tok:n1]');
     expect(h.sent[0]!.body).toContain('Sandbox mode');
     expect(h.sent[0]!.body).toContain('Which column?');
+    expect(h.sent[0]!.body).toContain('<strong>2 h</strong>');
+    expect(h.sent[0]!.body).not.toMatch(/proposed range|→/);
     expect(readdirSync(h.mailPaths.outbox).some((f) => f.endsWith('.html'))).toBe(true);
     expect(h.writer.list()).toEqual([]); // nothing written before approval
 
+    // A range proposed before range planning was retired is dropped at APPROVE, not reserved.
+    h.store.propose('42', 2, { start: '2026-01-05T10:00:00.000Z', finish: '2026-01-05T12:00:00.000Z' });
+    h.setNow(new Date('2026-01-05T10:37:00Z'));
     h.reply(42, 'APPROVE');
     await h.worker.tick();
 
     expect(h.store.get('42')!.state).toBe('IMPLEMENTING');
-    expect(h.store.slot('42')).toMatchObject({ status: 'reserved', writtenStart: '2026-01-05T10:00:00.000Z' });
+    expect(h.store.slot('42')).toBeNull();
     expect(h.writer.list('42').map((w) => [w.operation, w.payload])).toEqual([
       ['setState', { state: 'Active' }],
-      ['writeEstimate', { hours: 2, start: '2026-01-05T10:00:00.000Z', finish: '2026-01-05T12:00:00.000Z' }],
+      ['writeEstimate', { hours: 2, startDate: '2026-01-05T10:37:00.000Z' }],
     ]);
     expect(h.store.openGateForTicket('42')).toBeNull();
     expect(h.inbox.pendingCount()).toBe(0);
   });
 
-  it('a second ticket gets the next non-overlapping range', async () => {
+  it('Gate 1 plans no range: two tickets at the gate leave the time-slot ledger empty', async () => {
     const h = harness();
     h.inbox.recordNewAssignment(workItem(1));
     h.inbox.recordNewAssignment(workItem(2));
     h.results.push(() => ok(analysis({ estimateHours: 2 })), () => ok(analysis({ estimateHours: 3 })));
     await h.worker.tick();
-    expect(h.store.slot('1')).toMatchObject({ start: '2026-01-05T10:00:00.000Z', finish: '2026-01-05T12:00:00.000Z' });
-    expect(h.store.slot('2')).toMatchObject({ start: '2026-01-05T12:00:00.000Z', finish: '2026-01-05T16:00:00.000Z' });
+    expect(h.store.get('1')!.state).toBe('AWAITING_ESTIMATE');
+    expect(h.store.get('2')!.state).toBe('AWAITING_ESTIMATE');
+    expect(h.store.occupied()).toEqual([]);
+    expect(h.sent.map((m) => /<strong>(\d+) h<\/strong>/.exec(m.body)?.[1])).toEqual(['2', '3']);
+  });
+
+  it('the analyze prompt gets the last workflow.calibrationTickets completed tickets\' metrics, newest first, and not the ticket itself', async () => {
+    const h = harness({ calibrationTickets: 2 });
+    const completed = (id: string, completedAt: string, estimateHours: number, insertTicket = true) => {
+      // The prompt shows the title snapshotted at completion, not the live one.
+      if (insertTicket) h.db.prepare("INSERT INTO tickets (id, title, state, created_at, updated_at) VALUES (?, ?, 'SMOKE_PASSED', 'x', 'x')").run(id, `Live ${id}`);
+      new MetricsStore(h.db).upsert({
+        ticketId: id, title: `Done ${id}`, estimateHours, completedAt, startedAt: null, elapsedMs: 4 * 3_600_000, analyzeMs: null, gateWaitMs: null, implementLoopMs: 3 * 3_600_000, implementWindowMs: 3.5 * 3_600_000, smokeMs: null,
+        loc: { prodAdded: 120, prodDeleted: 10, testAdded: 60, testDeleted: 0, filesChanged: 5 },
+      });
+    };
+    completed('80', '2026-01-02T10:00:00.000Z', 2);
+    completed('81', '2026-01-03T10:00:00.000Z', 3);
+    completed('82', '2026-01-01T10:00:00.000Z', 5);
+    h.inbox.recordNewAssignment(workItem(83));
+    // The analyzed ticket's own row (e.g. re-entering work later) is the newest, and still left out.
+    completed('83', '2026-01-04T10:00:00.000Z', 8, false);
+    await h.worker.tick();
+    const prompt = h.runs[0]!.prompt;
+    expect(prompt).toContain('Use them to calibrate estimateHours');
+    const block = prompt.slice(prompt.indexOf('Recently completed tickets'));
+    const ids = [...block.matchAll(/"id": "(\d+)"/g)].map((m) => m[1]);
+    expect(ids).toEqual(['81', '80']);
+    expect(block).toContain('"title": "Done 81"');
+    expect(block).not.toContain('Live 81');
+    expect(block).toContain('"actualElapsedHours": 4');
+    expect(block).toContain('"implementationLoopHours": 3');
+    expect(block).toContain('"implementationWindowHours": 3.5');
+  });
+
+  it('no calibration section without history, or with workflow.calibrationTickets = 0', async () => {
+    const none = harness();
+    none.inbox.recordNewAssignment(workItem(84));
+    await none.worker.tick();
+    expect(none.runs[0]!.prompt).not.toContain('Recently completed tickets');
+    const off = harness({ calibrationTickets: 0 });
+    off.db.prepare("INSERT INTO tickets (id, title, state, created_at, updated_at) VALUES ('85', 't', 'SMOKE_PASSED', 'x', 'x')").run();
+    new MetricsStore(off.db).upsert({ ticketId: '85', title: 't', estimateHours: 1, completedAt: '2026-01-02T10:00:00.000Z', startedAt: null, elapsedMs: null, analyzeMs: null, gateWaitMs: null, implementLoopMs: null, implementWindowMs: null, smokeMs: null, loc: null });
+    off.inbox.recordNewAssignment(workItem(86));
+    await off.worker.tick();
+    expect(off.runs[0]!.prompt).not.toContain('Recently completed tickets');
+  });
+
+  it('the Start Date is the reply time only between the gate opening and now; otherwise now, with a warning', async () => {
+    for (const [id, offsetMs] of [[90, -60_000], [91, 3_600_000]] as const) {
+      const h = harness();
+      h.inbox.recordNewAssignment(workItem(id));
+      await h.worker.tick(); // gate opened at 10:00
+      h.setNow(new Date('2026-01-05T10:20:00Z'));
+      const gate = h.store.openGateForTicket(String(id))!;
+      // A valid reply dated before the gate opened, or in the future (a wrong or forged header).
+      const reply = {
+        internetMessageId: `<r${id}@example.com>`, conversationId: gate.conversationId!, inReplyTo: [gate.gateMessageId!], from: OWNER,
+        subject: gate.subject!, uniqueBody: 'APPROVE', receivedAt: new Date(MONDAY_10.getTime() + offsetMs).toISOString(), headers: {},
+      };
+      h.inbox.recordGateReply(reply.internetMessageId, { nonce: gate.nonce, reply });
+      await h.worker.tick();
+      expect(h.store.get(String(id))!.state).toBe('IMPLEMENTING');
+      expect(h.writer.list(String(id)).find((w) => w.operation === 'writeEstimate')!.payload).toEqual({ hours: 2, startDate: '2026-01-05T10:20:00.000Z' });
+      expect(h.logger.lines.find((l) => l.event === 'gate.reply-time-out-of-range')!.level).toBe('warn');
+    }
   });
 
   it('free-text answers resume the analysis session and send a new gate; the old one is closed', async () => {
@@ -244,7 +315,8 @@ describe('M1 workflow (sandbox, local mailbox)', () => {
       '[Ticket Agent] #7 Estimate — Item 7 [tok:n2]',
     ]);
     expect(h.store.gateByNonce('n1')!.consumedAt).not.toBeNull();
-    expect(h.store.slot('7')).toMatchObject({ hours: 3, finish: '2026-01-05T13:00:00.000Z' });
+    expect(h.sent[1]!.body).toContain('<strong>3 h</strong>');
+    expect(h.store.slot('7')).toBeNull();
     expect(h.writer.list()).toEqual([]);
   });
 
@@ -308,17 +380,17 @@ describe('M1 workflow (sandbox, local mailbox)', () => {
     expect(h.logger.lines.filter((l) => l.event === 'gate.reply-ignored')).toHaveLength(1);
   });
 
-  it('re-allocates at APPROVE when the proposed start already passed', async () => {
+  it('APPROVE writes the approval time as the Start Date, even a day later and in the lunch gap between work blocks, and never a Finish Date', async () => {
     const h = harness();
     h.inbox.recordNewAssignment(workItem(6));
     await h.worker.tick();
-    const stale = h.store.slot('6')!;
-    h.setNow(new Date('2026-01-06T09:10:00Z'));
+    h.setNow(new Date('2026-01-06T13:42:00Z'));
     h.reply(6, 'APPROVE');
     await h.worker.tick();
-    const estimates = h.writer.list('6').filter((w) => w.operation === 'writeEstimate').map((w) => w.payload as { start: string });
-    expect(estimates).toEqual([{ hours: 2, start: '2026-01-06T09:30:00.000Z', finish: '2026-01-06T11:30:00.000Z' }]);
-    expect(estimates.some((e) => e.start === stale.start)).toBe(false);
+    expect(h.writer.list('6').map((w) => [w.operation, w.payload])).toEqual([
+      ['setState', { state: 'Active' }],
+      ['writeEstimate', { hours: 2, startDate: '2026-01-06T13:42:00.000Z' }],
+    ]);
   });
 
   it('resumes a gate that was opened but not sent, without analyzing again', async () => {
@@ -584,13 +656,15 @@ describe('M1 workflow (sandbox, local mailbox)', () => {
     await h.worker.tick();
     h.faults.crashAfterEstimateWrites = 1;
     h.reply(22, 'APPROVE');
+    // The replay runs later than the reply: the Start Date is still the reply's time.
+    h.setNow(new Date('2026-01-05T10:05:00Z'));
     await h.worker.tick();
     expect(h.store.get('22')!.state).toBe('IMPLEMENTING');
     const ops = h.writer.list('22').map((w) => [w.operation, w.payload]);
     // The same writes, repeated: never skipped, never different.
     expect(ops.filter(([op]) => op === 'writeEstimate')).toHaveLength(2);
     expect(new Set(ops.filter(([op]) => op === 'writeEstimate').map(([, p]) => JSON.stringify(p))).size).toBe(1);
-    expect(h.store.slot('22')!.status).toBe('reserved');
+    expect(ops.find(([op]) => op === 'writeEstimate')![1]).toEqual({ hours: 2, startDate: '2026-01-05T10:00:00.000Z' });
   });
 
   it('a notice that fails after a committed state change is logged, and the event still completes', async () => {
@@ -628,7 +702,7 @@ describe('M1 workflow (sandbox, local mailbox)', () => {
     h.store.saveAnalysis('25', 's-9', analysis({ estimateHours: 4 }));
     await h.worker.tick();
     expect(h.runs).toHaveLength(0);
-    expect(h.store.slot('25')!.hours).toBe(4);
+    expect(h.sent[0]!.body).toContain('<strong>4 h</strong>');
     expect(h.logger.lines.some((l) => l.event === 'analysis.reused')).toBe(true);
   });
 
@@ -714,10 +788,10 @@ describe('M1 workflow (sandbox, local mailbox)', () => {
     // The first attempt lost the race: the gate was not consumed and the range not reserved by it; the replay applied it once.
     expect(h.logger.lines.find((l) => l.event === 'event.failed')!.data).toMatchObject({ error: expect.stringMatching(/APPROVE: the ticket or its gate changed/) });
     expect(h.store.get('33')!.state).toBe('IMPLEMENTING');
-    expect(h.store.slot('33')!.status).toBe('reserved');
+    expect(h.inbox.list().filter((e) => e.kind === 'phase')).toHaveLength(1); // the implement phase, enqueued once
   });
 
-  it('APPROVE that loses a race leaves the gate open and the range proposed', async () => {
+  it('APPROVE that loses a race leaves the gate open; the block remembers the ticket was at the gate', async () => {
     const h = harness({ maxAttempts: 1 });
     h.inbox.recordNewAssignment(workItem(34));
     await h.worker.tick();
@@ -726,7 +800,7 @@ describe('M1 workflow (sandbox, local mailbox)', () => {
     h.reply(34, 'APPROVE');
     await h.worker.tick();
     expect(h.store.gateByNonce('n1')!.consumedAt).toBeNull();
-    expect(h.store.slot('34')!.status).toBe('proposed');
+    expect(h.store.get('34')).toMatchObject({ state: 'BLOCKED', previousState: 'AWAITING_ESTIMATE' });
   });
 
   it('an APPROVE whose tracker write keeps failing blocks the ticket; a second APPROVE waits for RETRY; RETRY applies the first exactly once', async () => {
@@ -845,7 +919,7 @@ describe('buildWorker', () => {
   const adapters = () =>
     ({
       workItems: {} as never,
-      workItemDetails: { getWorkItem: async () => ({}) as never, getRange: async () => null },
+      workItemDetails: { getWorkItem: async () => ({}) as never },
       codeHost: {} as never,
     }) as import('../src/orchestrator.js').Adapters;
 

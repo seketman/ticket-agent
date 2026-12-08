@@ -76,7 +76,9 @@
   },
   "stack": {
     "summary": "<backend> + <frontend>",
-    "testCommands": ["<test command>"]
+    "testCommands": ["<test command>"],
+    "testPathPatterns": ["*.test.*", "*.spec.*", "*_test.*", "test_*.py", "*Tests.cs", "*Test.cs", "**/test/**", "**/tests/**", "**/Test/**", "**/Tests/**", "**/__tests__/**", "**/spec/**", "**/*.Tests/**"],
+    "locExcludePatterns": ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "npm-shrinkwrap.json", "packages.lock.json"]
   },
   "polling": { "intervalSeconds": 300 },
   "schedule": {
@@ -106,6 +108,7 @@
     "worktreeRetentionDays": 7,
     "reviewBlockingSeverity": "major",
     "testTimeoutMinutes": 20,
+    "calibrationTickets": 10,
     "maxTurns": { "analyze": 40, "implement": 120, "review": 40, "smoke": 60, "pr": 20 }
   }
 }

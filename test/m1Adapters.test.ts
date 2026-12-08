@@ -71,34 +71,23 @@ describe('Azure DevOps detail reader', () => {
     expect(detail.fields).toEqual({ 'System.Tags': 'ui', 'parent.System.Description': 'story text' });
     expect(calls).toHaveLength(2);
   });
-
-  it('getRange returns the start and finish dates, or null when either is missing', async () => {
-    const { http, cfg } = devops(() =>
-      json({ id: 1, fields: { [cfg.fields.startDate]: '2026-01-05T09:00:00Z', [cfg.fields.finishDate]: '2026-01-05T11:00:00Z' } }),
-    );
-    expect(await new AzureDevOpsWorkItemDetailReader(http, cfg).getRange(1)).toEqual({
-      start: '2026-01-05T09:00:00.000Z',
-      finish: '2026-01-05T11:00:00.000Z',
-    });
-    const none = devops(() => json({ id: 1, fields: {} }));
-    expect(await new AzureDevOpsWorkItemDetailReader(none.http, none.cfg).getRange(1)).toBeNull();
-  });
 });
 
 describe('Azure DevOps live writer', () => {
-  it('sends JSON Patch with the configured field names', async () => {
+  it('sends JSON Patch with the configured field names: the estimate and Start Date at approval, the Finish Date alone at completion', async () => {
     const { http, cfg, calls } = devops(() => json({ id: 7 }));
     const writer = new AzureDevOpsWorkItemWriter(http, cfg);
     await writer.setState(7, 'Active');
-    await writer.writeEstimate(7, 2.5, { start: 'S', finish: 'F' });
+    await writer.writeEstimate(7, 2.5, 'S');
+    await writer.writeFinishDate(7, 'F');
     expect(calls[0]!.init.method).toBe('PATCH');
     expect((calls[0]!.init.headers as Record<string, string>)['Content-Type']).toBe('application/json-patch+json');
     expect(JSON.parse(String(calls[0]!.init.body))).toEqual([{ op: 'add', path: '/fields/System.State', value: 'Active' }]);
     expect(JSON.parse(String(calls[1]!.init.body))).toEqual([
       { op: 'add', path: `/fields/${cfg.fields.originalEstimate}`, value: 2.5 },
       { op: 'add', path: `/fields/${cfg.fields.startDate}`, value: 'S' },
-      { op: 'add', path: `/fields/${cfg.fields.finishDate}`, value: 'F' },
     ]);
+    expect(JSON.parse(String(calls[2]!.init.body))).toEqual([{ op: 'add', path: `/fields/${cfg.fields.finishDate}`, value: 'F' }]);
     await expect(writer.setState(0, 'x')).rejects.toThrow(/Invalid work item id/);
   });
 });
@@ -109,14 +98,16 @@ describe('sandbox writer', () => {
     const logger = silentLogger();
     const writer = new SandboxWorkItemWriter(db, logger, () => new Date('2026-01-05T10:00:00Z'));
     await writer.setState(5, 'Active');
-    await writer.writeEstimate(5, 3, { start: 'S', finish: 'F' });
+    await writer.writeEstimate(5, 3, 'S');
+    await writer.writeFinishDate(5, 'F');
     await writer.addComment(5, 'secret-ish text');
     expect(writer.list('5').map((w) => [w.operation, w.payload])).toEqual([
       ['setState', { state: 'Active' }],
-      ['writeEstimate', { hours: 3, start: 'S', finish: 'F' }],
+      ['writeEstimate', { hours: 3, startDate: 'S' }],
+      ['writeFinishDate', { finishDate: 'F' }],
       ['addComment', { markdown: 'secret-ish text' }],
     ]);
-    expect(logger.lines.filter((l) => l.event === 'sandbox.write')).toHaveLength(3);
+    expect(logger.lines.filter((l) => l.event === 'sandbox.write')).toHaveLength(4);
     expect(JSON.stringify(logger.lines)).not.toContain('secret-ish text');
     db.close();
   });

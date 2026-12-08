@@ -86,7 +86,7 @@ const MIGRATIONS: string[] = [
   CREATE TABLE sandbox_writes (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     ticket_id    TEXT NOT NULL,
-    operation    TEXT NOT NULL,                     -- setState | writeEstimate | writeRange | logCompletedWork | addComment
+    operation    TEXT NOT NULL,                     -- setState | writeEstimate | writeFinishDate | logCompletedWork | addComment
     payload      TEXT NOT NULL,                     -- JSON: the values that would have been written
     recorded_at  TEXT NOT NULL
   );
@@ -109,6 +109,29 @@ const MIGRATIONS: string[] = [
     snapshot   TEXT NOT NULL,                          -- JSON CloneTrust
     updated_at TEXT NOT NULL
   );
+  `,
+  // Per-ticket metrics, recorded at completion (SMOKE_PASSED until M4); feed estimate calibration and `status`.
+  `
+  CREATE TABLE ticket_metrics (
+    ticket_id       TEXT PRIMARY KEY REFERENCES tickets (id),
+    title           TEXT NOT NULL,                     -- the title at completion: control characters removed, at most 120 chars
+    estimate_hours  REAL,                              -- the approved estimate
+    started_at      TEXT,                              -- start of the first analyze run
+    completed_at    TEXT NOT NULL,                     -- when the ticket was completed (SMOKE_PASSED until M4)
+    elapsed_ms      INTEGER,                           -- started_at -> completed_at, owner gate waits included
+    analyze_ms      INTEGER,                           -- sum of analyze runs
+    gate_wait_ms    INTEGER,                           -- owner gate waits (gate opened -> owner reply), overlaps counted once
+    implement_loop_ms INTEGER,                         -- sum of implement, review and fix runs (model run time)
+    implement_window_ms INTEGER,                       -- first implement run -> last smoke run, minus earlier smoke runs and owner waits
+    smoke_ms        INTEGER,                           -- sum of smoke runs
+    prod_added      INTEGER,                           -- git diff --numstat <base>...<branch>, split by stack.testPathPatterns; stack.locExcludePatterns left out
+    prod_deleted    INTEGER,
+    test_added      INTEGER,
+    test_deleted    INTEGER,
+    files_changed   INTEGER,                           -- binary files count here, not in the line counts
+    recorded_at     TEXT NOT NULL
+  );
+  CREATE INDEX ticket_metrics_completed ON ticket_metrics (completed_at);
   `,
 ];
 

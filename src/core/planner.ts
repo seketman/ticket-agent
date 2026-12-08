@@ -1,3 +1,4 @@
+// Retired for this profile: not on the Gate 1 or APPROVE path; see docs/design.md#time-slot-planner.
 import type { Day } from '../config/schema.js';
 import type { TimeRange } from './ports.js';
 import { HOUR_MS, MINUTE_MS } from './time.js';
@@ -108,6 +109,6 @@ export function nextFreeStart(now: Date, occupied: ReadonlyArray<TimeRange>): Da
   return new Date(latest);
 }
 
-// TODO(design open item 20): re-pack (place non-fixed ranges again after a change), owner
-// pins read back from the tracker, and `slot=` overrides at the gates. Until then allocation
-// is append-only, REJECT/REASSIGNED leave a hole, and a reply carrying `slot=` is refused.
+// TODO(design open item 20, only for a profile with planned ranges): re-pack, owner pins read
+// back from the tracker, and `slot=` overrides at the gates. In this profile no range is
+// planned, and the workflow refuses a reply carrying `slot=` with a notice.

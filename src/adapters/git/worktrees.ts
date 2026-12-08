@@ -193,6 +193,15 @@ export class TicketWorktrees {
     return { stat, diff: full.slice(0, MAX_DIFF_CHARS), truncated: full.length > MAX_DIFF_CHARS };
   }
 
+  /**
+   * `git diff --numstat -z --no-renames <base>...HEAD`, raw, for the ticket
+   * metrics: NUL-separated records, so no path is quoted; no renames, so each
+   * record names one path.
+   */
+  async numstat(dir: string, baseCommit: string): Promise<string> {
+    return (await this.git(['-C', dir, 'diff', '--no-ext-diff', '--no-textconv', '--numstat', '-z', '--no-renames', `${baseCommit}...HEAD`])).stdout;
+  }
+
   /** The state a shell run must not change outside its worktree. */
   async snapshot(): Promise<WorkSnapshot> {
     const clone = this.opts.cloneDir;

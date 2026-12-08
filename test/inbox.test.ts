@@ -35,7 +35,7 @@ describe('inbox', () => {
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as Array<{ name: string }>)
       .map((r) => r.name)
       .filter((n) => !n.startsWith('sqlite_'));
-    expect(tables).toEqual(['approvals', 'clone_trust', 'inbox', 'runs', 'sandbox_writes', 'tickets', 'time_slots']);
+    expect(tables).toEqual(['approvals', 'clone_trust', 'inbox', 'runs', 'sandbox_writes', 'ticket_metrics', 'tickets', 'time_slots']);
   });
 
   it('dedupes assignments by source id and creates one NEW ticket', () => {

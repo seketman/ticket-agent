@@ -27,7 +27,9 @@ import { SandboxWorkItemWriter } from './adapters/sandbox/workItemWriter.js';
 import { DpapiSecretBackend } from './secrets/dpapi.js';
 import { openDatabase, openDatabaseReadOnly } from './storage/db.js';
 import { Inbox } from './storage/inbox.js';
+import { MetricsStore } from './storage/metricsStore.js';
 import { TicketStore } from './storage/ticketStore.js';
+import { formatMetrics } from './core/metrics.js';
 import { SECRET_NAME, secretValueProblem } from './secrets/secretStore.js';
 
 /** The package root, from dist/main.js or src/main.ts alike. */
@@ -42,7 +44,7 @@ Commands:
   secret set <name>   Store a secret for "dpapi:<name>" refs (Windows only); reads the value from a hidden prompt or stdin
   reply <id> <text>   Answer the open gate of work item <id> (local mailbox only), e.g. "reply 123 APPROVE";
                       use "-" as the text to read a multi-line reply from stdin
-  status              List the tickets the agent knows, their open gates, ranges and sandbox writes; changes nothing
+  status              List the tickets the agent knows, their open gates, metrics and sandbox writes; changes nothing
 
 Options:
   --config <path>     Config file (default: $TICKET_AGENT_CONFIG or ./config.local.json)
@@ -136,6 +138,7 @@ async function status(configPath: string): Promise<number> {
   try {
     const store = new TicketStore(db);
     const writes = new SandboxWorkItemWriter(db, { info: () => {} });
+    const metrics = new MetricsStore(db);
     process.stdout.write(describeMode(config));
     const tickets = store.list();
     if (!tickets.length) process.stdout.write('No tickets yet.\n');
@@ -143,8 +146,11 @@ async function status(configPath: string): Promise<number> {
       const slot = store.slot(t.id);
       const gate = store.openGateForTicket(t.id);
       process.stdout.write(`#${t.id} ${t.state}${t.state === 'BLOCKED' ? ` (was ${t.previousState}, step ${t.failedStep})` : ''} — ${printable(t.title)}\n`);
+      // Legacy: only a range a pre-v0.7 Gate 1 proposed and APPROVE has not dropped yet (range planning is retired).
       if (slot) process.stdout.write(`    range ${slot.status}: ${slot.start} → ${slot.finish} (${slot.hours} h)\n`);
       if (gate) process.stdout.write(`    open ${gate.gate} gate${gate.gateMessageId ? '' : ' (not sent yet)'}\n`);
+      const m = metrics.get(t.id);
+      if (m) process.stdout.write(`    ${formatMetrics(m)}\n`);
       for (const w of writes.list(t.id)) process.stdout.write(`    sandbox ${w.operation} ${printable(JSON.stringify(w.payload))}\n`);
     }
     const dead = new Inbox(db).deadLetters();

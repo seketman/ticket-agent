@@ -16,6 +16,17 @@ function problemsOf(raw: unknown): string[] {
 }
 
 describe('config validation', () => {
+  it('schedule.workDays, workBlocks and slotGranularityMinutes are optional (retired planner), and still validated when present', () => {
+    const without = validRawConfig();
+    delete without.schedule.workDays;
+    delete without.schedule.workBlocks;
+    delete without.schedule.slotGranularityMinutes;
+    expect(parseConfig(without).schedule.workBlocks).toBeUndefined();
+    const bad = validRawConfig();
+    bad.schedule.workBlocks = [{ start: '13:00', end: '09:00' }];
+    expect(problemsOf(bad).join('\n')).toMatch(/workBlocks/);
+  });
+
   it('accepts a complete config', () => {
     const cfg = parseConfig(validRawConfig());
     expect(cfg.owner.email).toBe('owner@example.com');

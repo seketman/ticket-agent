@@ -1,40 +1,15 @@
 import { escapeHtml } from './html.js';
 import type { Analysis } from './analyze.js';
 import type { ReviewRecord } from '../storage/ticketStore.js';
-import type { OutgoingMail, TimeRange } from './ports.js';
+import type { OutgoingMail } from './ports.js';
 import type { SmokeRecord } from './smoke.js';
 import { gateToken, type Keyword } from './replies.js';
-
-/** Formats an instant in `timeZone` with a pattern of yyyy, MM, dd, HH and mm tokens. */
-export function formatLocal(iso: string, timeZone: string, pattern: string): string {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(new Date(iso));
-  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
-  return pattern
-    .replace(/yyyy/g, get('year'))
-    .replace(/MM/g, get('month'))
-    .replace(/dd/g, get('day'))
-    .replace(/HH/g, get('hour'))
-    .replace(/mm/g, get('minute'));
-}
 
 export interface Gate1Input {
   subjectPrefix: string;
   ticket: { id: number; title: string; url: string };
   analysis: Analysis;
-  range: TimeRange;
-  /** Start/Finish already on the ticket before the agent wrote it, if any. */
-  existingRange: TimeRange | null;
   nonce: string;
-  timeZone: string;
-  dateFormat: string;
   /** Accepted keyword sets; the first is English. */
   keywords: Array<Record<Keyword, string>>;
   sandbox: boolean;
@@ -47,18 +22,21 @@ export function gate1Subject(prefix: string, id: number, title: string, nonce: s
 const list = (items: string[]) =>
   items.length ? `<ul>${items.map((i) => `<li>${escapeHtml(i)}</li>`).join('')}</ul>` : '<p><em>None.</em></p>';
 
-/** Gate 1: estimate, proposed range, open questions. Reply examples are quoted («...») so they never parse as a reply. */
+/**
+ * Gate 1: estimate in hours and open questions. No date range: approving sets
+ * the Start Date to the approval time, and the Finish Date is written when the
+ * work is done. Reply examples are quoted («...») so they never parse as a reply.
+ */
 export function gate1Email(input: Gate1Input): OutgoingMail {
-  const { analysis: a, range, timeZone: tz, dateFormat: fmt } = input;
-  const show = (r: TimeRange) => `${formatLocal(r.start, tz, fmt)} → ${formatLocal(r.finish, tz, fmt)} (${tz})`;
+  const { analysis: a } = input;
   const words = input.keywords.map((k) => `«${k.approve}»`).join(' / ');
   const rejects = input.keywords.map((k) => `«${k.reject} &lt;reason&gt;»`).join(' / ');
   const body = [
     input.sandbox ? '<p><strong>Sandbox mode:</strong> nothing will be written to the work item; writes are only recorded locally.</p>' : '',
     `<p><a href="${escapeHtml(input.ticket.url)}">#${input.ticket.id} ${escapeHtml(input.ticket.title)}</a></p>`,
     `<h4>Summary</h4><p>${escapeHtml(a.summary)}</p>`,
-    `<h4>Estimate</h4><p><strong>${a.estimateHours} h</strong> — proposed range ${escapeHtml(show(range))}</p>`,
-    input.existingRange ? `<p>Dates already on the ticket: ${escapeHtml(show(input.existingRange))}. Approving overwrites them.</p>` : '',
+    `<h4>Estimate</h4><p><strong>${a.estimateHours} h</strong></p>`,
+    '<p>Approving sets the ticket Active, with this estimate and the approval time as its Start Date. The Finish Date is written when the work is done.</p>',
     `<h4>Approach</h4><p>${escapeHtml(a.approach).replace(/\n/g, '<br>')}</p>`,
     `<h4>Open questions</h4>${list(a.questions)}`,
     `<h4>Risks</h4>${list(a.risks)}`,

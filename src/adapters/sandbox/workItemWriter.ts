@@ -26,12 +26,12 @@ export class SandboxWorkItemWriter implements WorkItemWriter {
     this.record(id, 'setState', { state });
   }
 
-  async writeEstimate(id: number, hours: number, range: TimeRange): Promise<void> {
-    this.record(id, 'writeEstimate', { hours, ...range });
+  async writeEstimate(id: number, hours: number, startDate: string): Promise<void> {
+    this.record(id, 'writeEstimate', { hours, startDate });
   }
 
-  async writeRange(id: number, range: TimeRange): Promise<void> {
-    this.record(id, 'writeRange', { ...range });
+  async writeFinishDate(id: number, finishDate: string): Promise<void> {
+    this.record(id, 'writeFinishDate', { finishDate });
   }
 
   async logCompletedWork(id: number, hours: number, range: TimeRange): Promise<void> {

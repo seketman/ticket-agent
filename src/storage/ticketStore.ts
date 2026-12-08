@@ -108,6 +108,8 @@ export interface WorkState {
   smokeFixCycle?: number;
   /** M3: app processes started and not yet stopped (cleared after a verified stop); a crash leaves them here. */
   app?: Array<{ name: string; pid: number }>;
+  /** When the ticket was completed (SMOKE_PASSED until M4): its Finish Date and the metrics' end, stored once for replays. */
+  completedAt?: string;
 }
 
 /**
@@ -423,6 +425,7 @@ export class TicketStore {
     return r ? toSlot(r) : null;
   }
 
+  // Retired for this profile (no range is planned); see docs/design.md#time-slot-planner.
   /** Every occupied range (proposed, reserved, logged or pinned), except `exceptTicketId`'s own. */
   occupied(exceptTicketId?: string): SlotRow[] {
     return (this.db.prepare('SELECT * FROM time_slots ORDER BY start').all() as unknown as RawSlot[])
@@ -430,6 +433,7 @@ export class TicketStore {
       .filter((s) => s.ticketId !== exceptTicketId);
   }
 
+  // Retired for this profile (no range is planned); see docs/design.md#time-slot-planner.
   /** Inserts or replaces a ticket's range as `proposed`. */
   propose(ticketId: string, hours: number, range: TimeRange): void {
     this.db
@@ -440,6 +444,7 @@ export class TicketStore {
       .run(ticketId, range.start, range.finish, hours);
   }
 
+  // Retired for this profile (no range is planned); see docs/design.md#time-slot-planner.
   /** Marks the range reserved and records what was written to the ticket. */
   reserve(ticketId: string, range: TimeRange): void {
     this.db

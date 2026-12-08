@@ -12,7 +12,7 @@ import { type ReviewRecord, TERMINAL_STATES, type TestRun, type TicketRow, type 
 import { branchName, configKeysChanged } from '../adapters/git/worktrees.js';
 import type { VerifyResult, WorkSnapshot } from '../adapters/git/worktrees.js';
 import { MINUTE_MS } from './time.js';
-import { type Analysis, analysisSchema, analyzePrompt, analyzeRequest, analyzeWithAnswersPrompt, reanalyzePrompt } from './analyze.js';
+import { type Analysis, type AnalyzeContext, analysisSchema, analyzePrompt, analyzeRequest, analyzeWithAnswersPrompt, reanalyzePrompt } from './analyze.js';
 import type { ClaudeRunRequest, ClaudeRunResult } from './claude.js';
 import { blockEmail, gate1Email, smokePassedEmail } from './gateEmail.js';
 import {
@@ -45,7 +45,8 @@ import {
   workResultSchema,
 } from './workPhases.js';
 import { escapeHtml } from './html.js';
-import { allocate, nextFreeStart } from './planner.js';
+import { type CalibrationEntry, calibrationEntry, computeTimings, type LocStats, parseNumstat, snapshotTitle } from './metrics.js';
+import { MetricsStore } from '../storage/metricsStore.js';
 import {
   type AppOutput,
   type AppRunner,
@@ -55,7 +56,6 @@ import {
   IncomingReply,
   NotificationKind,
   Notifier,
-  TimeRange,
   WorkItemDetail,
   WorkItemDetailReader,
   WorkItemSummary,
@@ -80,6 +80,8 @@ export interface Worktrees {
   head(dir: string): Promise<string>;
   log(dir: string, baseCommit: string): Promise<string[]>;
   diff(dir: string, baseCommit: string): Promise<{ stat: string; diff: string; truncated: boolean }>;
+  /** `git diff --numstat -z --no-renames <base>...HEAD`, raw: the ticket metrics' lines of code. */
+  numstat(dir: string, baseCommit: string): Promise<string>;
   snapshot(): Promise<WorkSnapshot>;
   isolation(trusted: WorkSnapshot, ownBranch: string | null): Promise<{ current: WorkSnapshot; problems: string[] }>;
   verify(dir: string, branch: string, baseCommit: string, trusted: WorkSnapshot, mustMoveFrom: string | null): Promise<VerifyResult>;
@@ -137,6 +139,9 @@ export const SHELL_NEEDS_SANDBOX =
 
 /** The step of a block raised when reviews keep finding problems; RETRY gives the ticket a fresh budget of rounds. */
 export const REVIEW_LIMIT_STEP = 'review-limit';
+
+/** The step of a failed Finish Date write at completion; RETRY replays the smoke event, which reuses the stored verdict. */
+export const FINISH_DATE_STEP = 'finish-date';
 
 /** M3: the step of a block raised when smoke tests keep failing; RETRY gives the ticket a fresh budget of fix cycles. */
 export const SMOKE_LIMIT_STEP = 'smoke-limit';
@@ -252,10 +257,12 @@ export class TicketWorkflow {
   /** Why each block gate was opened, for its email; a resend after a restart says less. */
   private readonly blockReasons = new Map<string, { step: string; reason: string }>();
   private repoSyncs = 0;
+  private readonly metrics: MetricsStore;
 
   constructor(private readonly deps: WorkflowDeps) {
     this.now = deps.now ?? (() => new Date());
     this.nonce = deps.nonce ?? (() => randomBytes(6).toString('hex'));
+    this.metrics = new MetricsStore(deps.db, this.now);
   }
 
   /** How many times the agent's clone reached the base branch; the worker ends a repo outage when it grows. */
@@ -350,7 +357,7 @@ export class TicketWorkflow {
     if (!detail) return;
     store.saveDetail(id, detail.title, detail);
     const analysis =
-      this.storedAnalysis(id) ?? (await this.analyze(id, (base) => analyzePrompt(detail, this.analyzeContext(base))));
+      this.storedAnalysis(id) ?? (await this.analyze(id, (base) => analyzePrompt(detail, this.analyzeContext(id, base))));
     await this.proposeAndSendGate1(id, detail, analysis);
   }
 
@@ -402,11 +409,11 @@ export class TicketWorkflow {
         return;
       case 'approve':
         if (parsed.slot) {
-          // slot= pins: design open item 20 (see the TODO in planner.ts). Refused rather than silently ignored.
-          await this.tellOwner(ticket, 'slot= is not supported yet. The estimate gate is still open; reply APPROVE without slot=.');
+          // Range planning is retired for this profile: no range is proposed, so none can be pinned. Refused rather than silently ignored.
+          await this.tellOwner(ticket, 'slot= is not supported: no date range is planned at Gate 1. The estimate gate is still open; reply APPROVE without slot=.');
           return;
         }
-        return this.approveEstimate(ticket, payload.nonce);
+        return this.approveEstimate(ticket, payload.nonce, payload.reply.receivedAt, gate.sentAt);
       case 'reject':
         return this.rejectEstimate(ticket, payload.nonce, parsed.reason);
       case 'answers':
@@ -416,30 +423,47 @@ export class TicketWorkflow {
     }
   }
 
-  private async approveEstimate(ticket: TicketRow, nonce: string): Promise<void> {
+  /**
+   * APPROVE: ticket → Active, Original Estimate and Start Date (the approval
+   * time) written; no Finish Date (written at completion) and no range.
+   * The approval time is the reply's receipt time, so a replay writes the same values when that
+   * time is in range; the out-of-range fallback (now) can differ on a replay (rare, accepted).
+   */
+  private async approveEstimate(ticket: TicketRow, nonce: string, repliedAt: string, gateSentAt: string): Promise<void> {
     const { store, writer, config, logger } = this.deps;
     if (ticket.state !== 'AWAITING_ESTIMATE') return;
     const detail = await this.ownedDetail(ticket);
     if (!detail) return;
     const analysis = analysisSchema.parse(ticket.analysis);
-    const slot = store.slot(ticket.id);
-    let range: TimeRange = slot ? { start: slot.start, finish: slot.finish } : this.allocateFor(ticket.id, analysis.estimateHours);
-    if (new Date(range.start).getTime() < this.now().getTime()) {
-      // The proposed start has passed: allocate again before writing.
-      range = this.allocateFor(ticket.id, analysis.estimateHours);
-      store.propose(ticket.id, analysis.estimateHours, range);
-    }
+    const startDate = this.approvalTime(ticket.id, repliedAt, gateSentAt);
     const id = Number(ticket.id);
     // Writes first, state last: a replay after a crash repeats the same writes, never skips them.
     await writer.setState(id, config.workItems.states.active);
-    await writer.writeEstimate(id, analysis.estimateHours, range);
+    await writer.writeEstimate(id, analysis.estimateHours, startDate);
     transaction(this.deps.db, () => {
       mustHold(store.consumeGate(nonce, { kind: 'approve' }), 'APPROVE');
-      store.reserve(ticket.id, range);
+      // A range proposed before range planning was retired is dropped, not reserved.
+      store.release(ticket.id);
       mustHold(store.setState(ticket.id, 'IMPLEMENTING', 'AWAITING_ESTIMATE'), 'APPROVE');
       this.enqueuePhase(ticket.id, 'implement');
     });
-    logger.info('ticket.approved', { ticketId: ticket.id, hours: analysis.estimateHours, ...range, sandbox: config.sandbox });
+    logger.info('ticket.approved', { ticketId: ticket.id, hours: analysis.estimateHours, startDate, sandbox: config.sandbox });
+  }
+
+  /**
+   * The Start Date written at APPROVE: the reply's receipt time when it lies
+   * between the gate's opening and now (a mail header can be wrong or
+   * forged); otherwise now, with a warning. Only an in-range receipt time
+   * makes a replay write the same value; the fallback (now) can differ on a
+   * replay (rare, accepted).
+   */
+  private approvalTime(ticketId: string, repliedAt: string, gateSentAt: string): string {
+    const now = this.now();
+    const replied = Date.parse(repliedAt);
+    const opened = Date.parse(gateSentAt);
+    if (Number.isFinite(replied) && (!Number.isFinite(opened) || replied >= opened) && replied <= now.getTime()) return new Date(replied).toISOString();
+    this.deps.logger.warn('gate.reply-time-out-of-range', { ticketId, repliedAt: excerpt(String(repliedAt), 40), gateSentAt, now: now.toISOString() });
+    return now.toISOString();
   }
 
   private async rejectEstimate(ticket: TicketRow, nonce: string, reason: string): Promise<void> {
@@ -450,7 +474,6 @@ export class TicketWorkflow {
       store.release(ticket.id);
       mustHold(store.setState(ticket.id, 'REJECTED', 'AWAITING_ESTIMATE'), 'REJECT');
     });
-    // Re-packing the remaining ranges: design open item 20.
     logger.info('ticket.rejected', { ticketId: ticket.id });
   }
 
@@ -483,7 +506,7 @@ export class TicketWorkflow {
         (base) =>
           fresh.sessionId
             ? reanalyzePrompt(answers, config.language.work)
-            : analyzeWithAnswersPrompt(detail, this.analyzeContext(base), answers),
+            : analyzeWithAnswersPrompt(detail, this.analyzeContext(ticket.id, base), answers),
         fresh.sessionId ?? undefined,
       ));
     // The text is kept: the implement phase hands the owner's answers to the model.
@@ -1292,17 +1315,35 @@ export class TicketWorkflow {
   }
 
   /**
-   * A passed smoke ends M3's work on the ticket: the owner is told (criteria
-   * with evidence, screenshots, review, commits), then SMOKE_TESTING →
-   * SMOKE_PASSED, where it waits for M4. Notice first, state last.
+   * A passed smoke ends M3's work on the ticket, its completion until M4's
+   * Gate 2: the Finish Date is written (the completion time, stored once so a
+   * replay writes the same value), the ticket's metrics are recorded (never
+   * failing the event), the owner is told (criteria with evidence,
+   * screenshots, review, commits), then SMOKE_TESTING → SMOKE_PASSED, where
+   * it waits for M4. Writes and notice first, state last.
    */
   private async smokePassed(ticket: TicketRow, detail: WorkItemDetail, work: WorkDeps, at: { dir: string; branch: string; baseCommit: string }, review: ReviewRecord, record: SmokeRecord): Promise<void> {
     const { store, config, logger } = this.deps;
-    const fresh = store.get(ticket.id)!;
+    let fresh = store.get(ticket.id)!;
     if (fresh.state !== 'SMOKE_TESTING') {
       logger.debug('workflow.skip', { ticketId: ticket.id, state: fresh.state, event: 'smoke-passed' });
       return;
     }
+    // The owner check runs before every tracker write; the smoke run may have taken a while.
+    const owned = await this.ownedDetail(fresh);
+    if (!owned) return;
+    let completedAt = fresh.work.completedAt;
+    if (!completedAt) {
+      completedAt = this.now().toISOString();
+      store.saveWork(ticket.id, { ...fresh.work, completedAt });
+      fresh = store.get(ticket.id)!;
+    }
+    try {
+      await this.deps.writer.writeFinishDate(Number(ticket.id), completedAt);
+    } catch (err) {
+      throw new PhaseError(`Could not write the Finish Date: ${excerpt(err instanceof Error ? err.message : String(err))}`, FINISH_DATE_STEP);
+    }
+    await this.recordMetrics(fresh, owned.title, work, at, completedAt);
     const commits = await this.gitStep(() => work.worktrees.log(at.dir, at.baseCommit), 'smoke');
     const mail = smokePassedEmail({
       subjectPrefix: config.mailbox.subjectPrefix,
@@ -1322,6 +1363,31 @@ export class TicketWorkflow {
     await this.safeNotify('smoke-passed', mail.subject, mail.body, { ticketId: ticket.id });
     mustHold(store.setState(ticket.id, 'SMOKE_PASSED', 'SMOKE_TESTING'), 'Smoke');
     logger.info('ticket.smoke-passed', { ticketId: ticket.id, head: record.head, n: record.n });
+  }
+
+  /**
+   * Records the ticket's metrics at completion: lines of code from the diff
+   * against its base (split by `stack.testPathPatterns`) and the phase
+   * durations derived from its runs and gates. Never throws: a failure is
+   * logged and the workflow goes on; a diff that cannot be read leaves the
+   * line counts null.
+   */
+  private async recordMetrics(ticket: TicketRow, title: string, work: WorkDeps, at: { dir: string; baseCommit: string }, completedAt: string): Promise<void> {
+    const { config, logger } = this.deps;
+    try {
+      let loc: LocStats | null = null;
+      try {
+        loc = parseNumstat(await work.worktrees.numstat(at.dir, at.baseCommit), config.stack.testPathPatterns, config.stack.locExcludePatterns);
+      } catch (err) {
+        logger.warn('metrics.loc-failed', { ticketId: ticket.id, ...errorFields(err) });
+      }
+      const timings = computeTimings(this.metrics.runs(ticket.id), this.metrics.gates(ticket.id), completedAt);
+      const estimate = analysisSchema.safeParse(ticket.analysis);
+      this.metrics.upsert({ ticketId: ticket.id, title: snapshotTitle(title), estimateHours: estimate.success ? estimate.data.estimateHours : null, completedAt, ...timings, loc });
+      logger.info('metrics.recorded', { ticketId: ticket.id, ...timings, ...(loc ?? {}) });
+    } catch (err) {
+      logger.warn('metrics.failed', { ticketId: ticket.id, ...errorFields(err) });
+    }
   }
 
   /** A git read in a phase; a failure becomes PhaseError(step). */
@@ -1421,9 +1487,10 @@ export class TicketWorkflow {
   // ------------------------------------------------------------ the gate
 
   /**
-   * Proposes a range and sends Gate 1. Opening the new gate consumes the
-   * previous one (recording `answered`) in the same transaction; the email is
-   * sent after, and `resumePendingGate` finishes a send a crash interrupted.
+   * Opens and sends Gate 1 (the estimate; no range is planned). Opening the
+   * new gate consumes the previous one (recording `answered`) in the same
+   * transaction; the email is sent after, and `resumePendingGate` finishes a
+   * send a crash interrupted.
    */
   private async proposeAndSendGate1(
     ticketId: string,
@@ -1432,37 +1499,21 @@ export class TicketWorkflow {
     answered?: { nonce: string; reply: unknown },
   ): Promise<void> {
     const { store } = this.deps;
-    const range = this.allocateFor(ticketId, analysis.estimateHours);
     const nonce = this.nonce();
     transaction(this.deps.db, () => {
       if (answered) mustHold(store.consumeGate(answered.nonce, answered.reply), 'Answers');
-      store.propose(ticketId, analysis.estimateHours, range);
       store.openGate(ticketId, 'estimate', nonce);
     });
     await this.sendGate1(ticketId, detail, analysis, nonce);
   }
 
   private async sendGate1(ticketId: string, detail: WorkItemDetail, analysis: Analysis, nonce: string): Promise<void> {
-    const { store, mailbox, config, reader, logger } = this.deps;
-    const slot = store.slot(ticketId);
-    if (!slot) throw new PhaseError(`No proposed range for ticket ${ticketId}`, 'gate1');
-    let existingRange: TimeRange | null = null;
-    if (!slot.writtenStart) {
-      try {
-        existingRange = await reader.getRange(Number(ticketId));
-      } catch (err) {
-        logger.warn('workitem.range-read-failed', { ticketId, ...errorFields(err) });
-      }
-    }
+    const { store, mailbox, config, logger } = this.deps;
     const mail = gate1Email({
       subjectPrefix: config.mailbox.subjectPrefix,
       ticket: { id: detail.id, title: detail.title, url: detail.url },
       analysis,
-      range: { start: slot.start, finish: slot.finish },
-      existingRange,
       nonce,
-      timeZone: config.timezone,
-      dateFormat: config.language.dateFormat,
       keywords: this.ownerKeywords(),
       sandbox: config.sandbox,
     });
@@ -1471,7 +1522,7 @@ export class TicketWorkflow {
       store.markGateSent(nonce, sent.internetMessageId, sent.conversationId, mail.subject);
       store.setState(ticketId, 'AWAITING_ESTIMATE');
     });
-    logger.info('gate.sent', { ticketId, gate: 'estimate', hours: analysis.estimateHours, start: slot.start, finish: slot.finish });
+    logger.info('gate.sent', { ticketId, gate: 'estimate', hours: analysis.estimateHours });
   }
 
   /**
@@ -1510,15 +1561,24 @@ export class TicketWorkflow {
     return parsed.data;
   }
 
-  private analyzeContext(repoBase: string) {
+  private analyzeContext(ticketId: string, repoBase: string): AnalyzeContext {
     const { config } = this.deps;
-    return { stackSummary: config.stack.summary, workLanguage: config.language.work, repoBase };
+    return { stackSummary: config.stack.summary, workLanguage: config.language.work, repoBase, history: this.calibrationHistory(ticketId) };
   }
 
-  private allocateFor(ticketId: string, hours: number): TimeRange {
-    const { store, config } = this.deps;
-    const occupied = store.occupied(ticketId);
-    return allocate(hours, nextFreeStart(this.now(), occupied), config.schedule, config.timezone);
+  /**
+   * The last `workflow.calibrationTickets` completed tickets' metrics, for the
+   * analyze prompt. A failure to read them only loses the calibration: logged, never thrown.
+   */
+  private calibrationHistory(ticketId: string): CalibrationEntry[] {
+    const limit = this.deps.config.workflow.calibrationTickets;
+    if (limit <= 0) return [];
+    try {
+      return this.metrics.recent(limit, ticketId).map(calibrationEntry);
+    } catch (err) {
+      this.deps.logger.warn('metrics.history-failed', { ticketId, ...errorFields(err) });
+      return [];
+    }
   }
 
   /** Runs the analyze phase and stores its result. Throws PhaseError on a failed or malformed run. */
@@ -1640,12 +1700,11 @@ export class TicketWorkflow {
       store.release(ticket.id);
       store.setState(ticket.id, 'REASSIGNED');
     });
-    // Re-packing the remaining ranges: design open item 20.
     logger.warn('ticket.reassigned', { ticketId: ticket.id });
     await this.safeNotify(
       'reassigned',
       `${config.mailbox.subjectPrefix} #${ticket.id} Reassigned — ${ticket.title}`,
-      `<p>#${ticket.id} is no longer assigned to you. The agent stopped working on it and released its range.</p>`,
+      `<p>#${ticket.id} is no longer assigned to you. The agent stopped working on it.</p>`,
       { ticketId: ticket.id },
     );
     return null;

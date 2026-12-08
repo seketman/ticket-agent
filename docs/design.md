@@ -2,7 +2,7 @@
 
 An always-on agent that works the Azure DevOps tickets assigned to one developer (the **owner**). It covers the whole routine: analyze, estimate, implement, review, smoke test, PR, merge, resolve and log hours. The owner approves at two gates by email. The agent runs on a Windows 11 laptop during a configured run window (e.g. weekdays 08:00–19:00).
 
-> **Status:** draft v0.6 (M3 built and tested on macOS, not yet run on the runner: smoke test in Chrome against the ticket's acceptance criteria, with the app started from the ticket's worktree; see [Smoke test (M3)](#smoke-test-m3); open items 31–36 are the runner checks). M2 (sandbox mode with a local mailbox: implement, review and fix in the agent's own worktrees, no push) is built and tested, and its shell isolation was verified live on macOS; it has not yet reached a clean review on a real ticket on the runner. The checks under [Verified on the runner laptop](#verified-on-the-runner-laptop) were done by hand. Everything listed under [Open items](#open-items) is still unverified.
+> **Status:** draft v0.7. v0.7 retires range planning at Gate 1 for this profile: Gate 1 shows the estimate in hours, `APPROVE` writes Original Estimate and Start Date (the approval time), and the Finish Date is written at completion (`SMOKE_PASSED` until M4); each completed ticket's metrics are recorded and the last ones calibrate the next estimates (see [Ticket metrics and estimate calibration](#ticket-metrics-and-estimate-calibration)). v0.6: M3 built and tested on macOS, not yet run on the runner: smoke test in Chrome against the ticket's acceptance criteria, with the app started from the ticket's worktree; see [Smoke test (M3)](#smoke-test-m3); open items 31–36 are the runner checks). M2 (sandbox mode with a local mailbox: implement, review and fix in the agent's own worktrees, no push) is built and tested, and its shell isolation was verified live on macOS; it has not yet reached a clean review on a real ticket on the runner. The checks under [Verified on the runner laptop](#verified-on-the-runner-laptop) were done by hand. Everything listed under [Open items](#open-items) is still unverified.
 >
 > **Language:** the agent's code, docs, comments, logs and prompts are in English. Input and output languages are configurable (see [Languages](#languages)).
 >
@@ -17,17 +17,17 @@ An always-on agent that works the Azure DevOps tickets assigned to one developer
 | Base branch | The project repo branch every ticket branch starts from and merges into (`codeHost.git.baseBranch`). |
 | Gate | A point where the agent stops and waits for the owner's email reply. |
 | Sandbox | A mode where every work-item write is recorded locally instead of being sent. See [Sandbox mode](#sandbox-mode). |
-| Range | A ticket's planned working time: one start and one finish. |
+| Range | A ticket's planned working time: one start and one finish. Not planned in this profile (see [Time-slot planner](#time-slot-planner)): the Start Date is the approval time and the Finish Date the completion time. |
 | Run | One `claude -p` process executing one phase, then exiting. |
 
 ## Quick path
 
 1. Every `polling.intervalSeconds` the orchestrator checks Azure DevOps for new tickets assigned to the owner and checks Outlook for replies to its emails.
 2. For a new ticket it runs `claude -p` to analyze it: ticket, user story, related emails, code and Figma.
-3. The time-slot planner proposes the next free, non-overlapping range inside the owner's work blocks (e.g. 09:00–11:00). The agent emails the owner the **estimate, the proposed range and open questions**, then waits. *(Gate 1)*
+3. The agent emails the owner the **estimate in hours and open questions**, then waits. *(Gate 1)* No date range is planned: on approval the ticket gets its Original Estimate and a Start Date (the approval time).
 4. After approval it implements, then loops review → fix until a review comes back clean. Then it runs local smoke tests in Chrome, and if those find problems it goes back to fixing.
-5. It opens the PR and emails the owner the **PR, smoke-test evidence, hours and range**, then waits. *(Gate 2)*
-6. After approval the orchestrator, not the model, merges into the base branch, sets the ticket to Resolved and logs the hours and range.
+5. It opens the PR and emails the owner the **PR, smoke-test evidence and hours**, then waits. *(Gate 2)*
+6. After approval the orchestrator, not the model, merges into the base branch, sets the ticket to Resolved and logs the hours and the Finish Date. Until M4 the Finish Date is written when the smoke test passes, and the ticket's metrics (durations, lines of code) are recorded then; they calibrate later estimates.
 
 ## Principles
 
@@ -37,11 +37,11 @@ An always-on agent that works the Azure DevOps tickets assigned to one developer
 | **Runs, not a long-lived chat** | Each phase is one `claude -p` run that exits. Waiting costs nothing, and the next phase resumes with `--resume <session_id>`. |
 | **Durable inbox for events** | Every trigger becomes a row in the inbox table, deduped by source id, so no event is lost. Delivery is at-least-once: a worker leases an event and marks it complete once its effects are durable; an event left incomplete by a crash is handed out again (lease expiry, or at startup under the owner lock). Handlers are idempotent, keyed by the event's source id, so a replay never does the work twice. A failed attempt keeps the event leased for a capped exponential delay (1 min, 5 min, 15 min, then 1 h); on the last attempt (5, the inbox's cap, the only one) the worker blocks the ticket behind a `RETRY` gate. An event whose fifth claim never finished is dead-lettered instead of replayed forever, and every dead letter also blocks its ticket and reaches the owner: none is silent. `complete` and `fail` take the claim, so a worker whose lease was re-claimed by another can no longer complete the event. A failure of a shared dependency is not the event's: when the agent's clone cannot be synced (step `sync-repo`), the event gets its attempt back (`postpone`, claim-checked like `fail`) and the worker pauses claiming of sync-needing events with the same backoff, while gate replies are still claimed (`claimNext` takes an optional `onlyKinds` filter), so an outage of up to a day never blocks or dead-letters tickets; after a day the attempts are spent again (see [Analyze](#phases-each-one-is-a-claude--p-run)). An event whose run was killed by shutdown is also postponed with its attempt given back. |
 | **Least privilege** | Native Windows has no sandbox. Explicit tool allowlists, hooks and a dedicated Chrome profile set the limits. |
-| **Start quiet** | The agent emails only for: gates, blocks and errors, reassignments, pinned-range overlaps, auth expiry warnings, a long code-host outage, the startup email and the daily digest. |
+| **Start quiet** | The agent emails only for: gates, blocks and errors, reassignments, auth expiry warnings, a long code-host outage, the startup email and the daily digest. |
 | **Client-agnostic code** | Client-specific values live in git-ignored config, never in code, docs, commits or committed prompts. |
 | **Ports and adapters** | The core only knows six interfaces (work items, code host, mailbox, design source, app runner, notifier). Azure DevOps, GitHub, Microsoft 365 and Figma are adapters chosen by config, so the agent can be reused in other environments by swapping adapters and profiles. |
 | **Owner-bound** | The config declares the owner, and every credential must prove it. An install never reads, changes or logs time on anyone else's tickets. See [Owner identity](#owner-identity). |
-| **Deterministic scheduling** | The model estimates hours; code assigns ranges from one ledger. The planner never creates an overlap. See [Time-slot planner](#time-slot-planner). |
+| **Estimates calibrated by history** | The model estimates hours; the dates on the ticket are facts (approval and completion), not a plan. Each completed ticket's metrics feed the next analyses. See [Ticket metrics and estimate calibration](#ticket-metrics-and-estimate-calibration); range planning is retired for this profile ([Time-slot planner](#time-slot-planner)). |
 
 ## Context: branches and environments (first profile)
 
@@ -94,9 +94,9 @@ The owner's clone is their own working copy, with their own worktrees. The agent
 |---|---|
 | Orchestrator | Node.js + TypeScript (Node 22+). Developed on macOS and runs unchanged on Windows. |
 | Agent runtime | Spawns `claude -p` (not the Agent SDK). It is the only path verified with `--chrome` headless on the runner. Revisit the SDK once it supports Chrome. |
-| State store | SQLite (`node:sqlite`) at `data/<owner-hash>/state.db`. Tables: `inbox`, `tickets`, `runs`, `approvals`, `time_slots`, `sandbox_writes`. |
+| State store | SQLite (`node:sqlite`) at `data/<owner-hash>/state.db`. Tables: `inbox`, `tickets`, `runs`, `approvals`, `time_slots` (unused while range planning is retired), `sandbox_writes`, `clone_trust`, `ticket_metrics`. |
 | Configuration | `config.example.json` (committed, placeholders only) and `config.local.json` (git-ignored, real values). Validated at startup against a schema. See [Configuration and adapters](#configuration-and-adapters). |
-| Time-slot planner | Deterministic module over the `time_slots` table. |
+| Time-slot planner | Deterministic module over the `time_slots` table. Retired for this profile: not on the Gate 1 or `APPROVE` path. |
 | Scheduling | Task Scheduler starts the orchestrator at logon. The orchestrator enforces `schedule.runWindow` itself, and a date in `schedule.holidays` (local date in `timezone`) counts as outside the window all day: nothing is polled or started. |
 | Deployment | `git pull` from the private repo and restart. No inbound ports. |
 | Monitoring | Outbound email (startup, gates, errors, digest at `schedule.digestAt`) plus JSONL logs per ticket. Read them over RDP when needed. Liveness: the outbound [heartbeat](#heartbeat) status file. |
@@ -105,7 +105,7 @@ The owner's clone is their own working copy, with their own worktrees. The agent
 
 ```
 data/<owner-hash>/         # the model is denied every file tool here (open item 12)
-  state.db                 # inbox, tickets, runs, approvals, time_slots, sandbox_writes
+  state.db                 # inbox, tickets, runs, approvals, time_slots, sandbox_writes, clone_trust, ticket_metrics
   secrets/<name>.dpapi     # DPAPI blobs
   mailbox/outbox/          # local mailbox: emails the agent "sent" (.html + .json)
   mailbox/replies/         # local mailbox: the owner's replies, written by `reply`
@@ -122,7 +122,7 @@ The core depends on ports; config picks one adapter per port. To reuse the agent
 
 | Port | Responsibility | First adapter | Possible later adapters |
 |---|---|---|---|
-| `WorkItemTracker` | Find assigned tickets, read ticket + user story + attachments, set state, log hours and range, comment | Azure DevOps (REST + official MCP for model reads) | Jira, GitHub Issues |
+| `WorkItemTracker` | Find assigned tickets, read ticket + user story + attachments, set state, write estimate and dates, log hours, comment | Azure DevOps (REST + official MCP for model reads) | Jira, GitHub Issues |
 | `CodeHost` | Clone, branch, open PR, merge PR, read PR status | GitHub (`gh`) | Azure Repos, GitLab |
 | `ApprovalMailbox` | Send gate emails, read and verify replies, search related threads | Local files (`mailbox.adapter = "local"`); Microsoft Graph waits on admin consent (open item 1) | Microsoft Graph, Outlook Web via Chrome |
 | `DesignSource` | Resolve design links in a ticket to frames and screenshots | Figma MCP | None needed |
@@ -139,7 +139,7 @@ Model-facing tools (MCP servers) are also generated from config: the orchestrato
   "profile": "example",
   "forbiddenTerms": ["<client-name>", "<product-name>", "<employer-name>"],   // commit and push hooks reject these; real values only in config.local.json
   "forbiddenTermsBinaryAllow": [],                                             // globs of binary files the hooks may skip (paths still checked)
-  "timezone": "<iana-timezone>",                    // e.g. "UTC"; all ranges and slot= values are in this zone
+  "timezone": "<iana-timezone>",                    // e.g. "UTC"; the run window, the digest time and the dates shown to the owner are in this zone
   "sandbox": true,                                  // REQUIRED, no default: true records work-item writes locally; false sends them
   "owner": {
     "email": "<owner@domain>",                      // must match the DevOps and Graph identities
@@ -202,7 +202,10 @@ Model-facing tools (MCP servers) are also generated from config: the orchestrato
   },
   "stack": {
     "summary": "<backend> + <frontend>",            // injected into analyze/implement prompts
-    "testCommands": ["<test command>"]              // run by the orchestrator in the worktree before each review (sh -c / cmd.exe /c, never PowerShell)
+    "testCommands": ["<test command>"],             // run by the orchestrator in the worktree before each review (sh -c / cmd.exe /c, never PowerShell)
+    "testPathPatterns": ["*.test.*", "*.spec.*", "*_test.*", "test_*.py", "*Tests.cs", "*Test.cs",
+      "**/test/**", "**/tests/**", "**/Test/**", "**/Tests/**", "**/__tests__/**", "**/spec/**", "**/*.Tests/**"],  // optional, these are the defaults: changed files that count as tests in the ticket metrics
+    "locExcludePatterns": ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "npm-shrinkwrap.json", "packages.lock.json"]  // optional, the defaults: left out of the metrics' lines and file count
   },
   "polling": { "intervalSeconds": 300 },
   "schedule": {
@@ -212,10 +215,10 @@ Model-facing tools (MCP servers) are also generated from config: the orchestrato
     "startupGraceMinutes": 15,
     "authCheckAt": "08:05",                         // reserved, still accepted: the Claude login is checked at startup and every 24 h
     "digestAt": "18:55",
-    "workDays": ["mon", "tue", "wed", "thu", "fri"],                                             // when the owner works (planning)
-    "workBlocks": [{ "start": "09:00", "end": "13:00" }, { "start": "14:00", "end": "18:00" }],
+    "workDays": ["mon", "tue", "wed", "thu", "fri"],                                             // optional: used only by the retired time-slot planner
+    "workBlocks": [{ "start": "09:00", "end": "13:00" }, { "start": "14:00", "end": "18:00" }],  // optional: retired planner only
     "holidays": [],                                 // "yyyy-MM-dd"
-    "slotGranularityMinutes": 30
+    "slotGranularityMinutes": 30                    // optional: retired planner only
   },
   "auth": { "expiryWarnDays": 3 },
   "heartbeat": {                                    // optional; see Heartbeat. Disabled: nothing runs and placeholders are allowed
@@ -232,6 +235,7 @@ Model-facing tools (MCP servers) are also generated from config: the orchestrato
     "maxOwnerChanges": 5, "worktreeRetentionDays": 7,   // reserved for M4+, still accepted
     "reviewBlockingSeverity": "major",              // blocker | major | minor | nit: findings at or above it make a review not clean
     "testTimeoutMinutes": 20,                       // bound for each stack.testCommands entry
+    "calibrationTickets": 10,                       // completed tickets whose metrics the analyze prompt gets (0 disables); default 10
     "maxTurns": { "analyze": 40, "implement": 120, "review": 40, "smoke": 60, "pr": 20 }
   }
 }
@@ -251,7 +255,7 @@ The orchestrator authenticates to Azure DevOps with a **personal access token (P
 |---|---|
 | Transport | HTTP Basic auth: empty user name, PAT as the password. |
 | Scopes, M0 | **Work Items: Read**. It covers the WIQL, work-item batch and fields calls; `connectionData` (identity) needs no specific scope. |
-| Scopes, M1 on | **Work Items: Read & write**, for state, estimate, range and hours writes. Replace the M0 token when M1 starts. |
+| Scopes, M1 on | **Work Items: Read & write**, for state, estimate, date and hours writes. Replace the M0 token when M1 starts. |
 | Model-facing MCP | Gets its own PAT with **Work Items: Read** only, so the model never holds write scope. |
 | Storage | `dpapi:azdo` (see above). Never in config, never logged. |
 | Expiry | Set by hand: the owner copies the expiry date shown when the PAT was created into `workItems.auth.expiresAt` (`yyyy-MM-dd`). Startup refuses an expired PAT and warns from `auth.expiryWarnDays` days before. While running, the poller re-checks it every tick: a warning at most once a day, and on expiry it logs `auth.pat-expired` and stops polling. A 401/403 while polling logs `auth.failed` and backs off exponentially, up to an hour. The email alert joins in M5. |
@@ -261,7 +265,7 @@ The orchestrator authenticates to Azure DevOps with a **personal access token (P
 
 `sandbox` is required and has no default: leaving it out is a config error, never live mode. The top level of the config is strict, so a misspelt key (`"sandbx"`) fails validation instead of being ignored. `start` logs the mode (`orchestrator.mode`), and `check` and `status` print it.
 
-With `"sandbox": true`, nothing the agent does reaches the work-item tracker's write API: in sandbox mode the live writer is never even constructed. Every write the workflow makes (state, Original Estimate, Start/Finish, completed hours, comments) goes to the `sandbox_writes` table and the log (`sandbox.write`; comment bodies are stored, not logged). Reads (polling, ticket detail, owner checks) still go to the tracker with the read-only PAT. `ticket-agent status` lists the recorded writes per ticket. Gate emails say they come from a sandbox run.
+With `"sandbox": true`, nothing the agent does reaches the work-item tracker's write API: in sandbox mode the live writer is never even constructed. Every write the workflow makes (state, Original Estimate, Start Date, Finish Date, completed hours, comments) goes to the `sandbox_writes` table and the log (`sandbox.write`; comment bodies are stored, not logged). Reads (polling, ticket detail, owner checks) still go to the tracker with the read-only PAT. `ticket-agent status` lists the recorded writes per ticket. Gate emails say they come from a sandbox run.
 
 Use it to debug the workflow on real tickets without touching the board. Together with the local mailbox and, from M2, worktrees in the agent's own clone with no push, a sandbox run changes nothing outside the runner.
 
@@ -287,13 +291,15 @@ The code can be shared with a teammate; one install never acts on another person
 |---|---|---|
 | `owner.email` equals DevOps `connectionData.authenticatedUser` and Graph `/me` (Graph adapter only; the local mailbox lives in the owner's data directory); `owner.githubAccount` equals the active `gh` account | At startup and after every token refresh | Refuse to start; log the mismatch |
 | Code adds `[System.AssignedTo] = owner.email` to every work-item query, whatever `workItems.query` says | Every poll | — |
-| The ticket is still assigned to the owner | Before **every** write (state, hours, range, comment) and before each phase | Ticket → `REASSIGNED` (see state machine) |
+| The ticket is still assigned to the owner | Before **every** write (state, estimate, dates, hours, comment) and before each phase | Ticket → `REASSIGNED` (see state machine) |
 | Gate replies come only from `owner.email` | Every reply | Ignore and log |
 | Per-owner storage under `data/<owner-hash>/` | Always | — |
 
 DPAPI-protected secrets are bound to the Windows user who created them, so a copied `data/` or config folder is useless on someone else's account. Every teammate signs in with their own DevOps, Graph, GitHub and Claude accounts, and the agent can only act on what those accounts can reach.
 
 ## Time-slot planner
+
+> **Retired for this profile (v0.7, owner decision 2026-12-08).** No range is planned: Gate 1 shows the estimate in hours only, `APPROVE` writes Original Estimate and Start Date (the approval time: when the `APPROVE` reply was received, clamped to [gate opened, now], else now with a warning; a replay writes the same value only for an in-range receipt time, the fallback can differ on a replay, rare and accepted) and no Finish Date, and the Finish Date is written at completion (`SMOKE_PASSED` until M4, then the Gate 2 / Resolved point). The planner module (`src/core/planner.ts`) and the `time_slots` table stay in the code but are not on the Gate 1 or `APPROVE` path; a range a pre-v0.7 Gate 1 proposed is dropped at `APPROVE`, and `APPROVE slot=...` is refused with a notice. Estimates are calibrated by history instead (see [Ticket metrics and estimate calibration](#ticket-metrics-and-estimate-calibration)). The rest of this section describes the retired design, kept for a profile that needs planned ranges.
 
 The planner turns hour estimates into non-overlapping ranges. In the first profile a range is the work item's **Start Date** and **Finish Date**: one continuous range per ticket.
 
@@ -347,24 +353,24 @@ NEW ─► ANALYZING ─► AWAITING_ESTIMATE ─┬─ answers ──► ANALYZ
 | From → To | Trigger | Side effect |
 |---|---|---|
 | `NEW → ANALYZING` | Poller found a new assignment | None. Analysis is read-only. |
-| `ANALYZING → AWAITING_ESTIMATE` | Analyze run returned a result | Planner adds a `proposed` range; Gate 1 email sent |
+| `ANALYZING → AWAITING_ESTIMATE` | Analyze run returned a result | Gate 1 email sent with the estimate in hours. No range is planned (range planning is retired for this profile; see [Time-slot planner](#time-slot-planner)) |
 | `AWAITING_ESTIMATE → ANALYZING` | Reply with free-text answers | Re-analysis resumes the analyze session |
-| `AWAITING_ESTIMATE → REJECTED` | `REJECT <reason>` | Range released, re-pack; ticket state unchanged; terminal |
-| `AWAITING_ESTIMATE → IMPLEMENTING` | `APPROVE` | Ticket → **Active**; range → `reserved`; write Original Estimate + Start/Finish; the implement phase is enqueued in the same transaction (it creates the worktree and branch) |
+| `AWAITING_ESTIMATE → REJECTED` | `REJECT <reason>` | Nothing written; ticket state unchanged; terminal |
+| `AWAITING_ESTIMATE → IMPLEMENTING` | `APPROVE` | Ticket → **Active**; write Original Estimate + Start Date (the approval time: the reply's receipt time, clamped to [gate opened, now], else now with a warning; only an in-range receipt time makes a replay write the same value); **no Finish Date** (written at completion) and no range; the implement phase is enqueued in the same transaction (it creates the worktree and branch) |
 | `IMPLEMENTING → REVIEWING` | Implement run finished and verified | Commits on the ticket branch; review enqueued |
 | `REVIEWING → FIXING` | Review returned findings at or above `reviewBlockingSeverity`, or a test command failed | Review-round counter +1; fix enqueued |
 | `FIXING → REVIEWING` | Fix run finished and verified | New commits (none needed for a review fix with only failing tests); review enqueued |
 | `REVIEWING → SMOKE_TESTING` | Review clean: no finding at or above the threshold and every test command passed | M2: "Review clean" notice; the ticket waits here. M3: the smoke phase is enqueued in the same transaction, and no separate notice is sent (its content moves into "Smoke passed") |
 | `SMOKE_TESTING → FIXING` | Smoke verdict `failed` (a criterion `fail`, a blocking issue, or an app process that exited during the run) and fewer than `maxFixCycles` fix cycles | Fix-cycle counter +1; fix enqueued with the failed criteria and issues |
-| `SMOKE_TESTING → SMOKE_PASSED` | Smoke verdict `passed` (M3) | Screenshots and result under `artifacts/<ticket-id>/smoke-<n>/`; "Smoke passed" notice to the owner; the ticket waits for M4 |
+| `SMOKE_TESTING → SMOKE_PASSED` | Smoke verdict `passed` (M3) | Screenshots and result under `artifacts/<ticket-id>/smoke-<n>/`; **Finish Date** written (the completion time; moves to the Gate 2 / Resolved point in M4); the ticket's [metrics](#ticket-metrics-and-estimate-calibration) recorded; "Smoke passed" notice to the owner; the ticket waits for M4 |
 | `SMOKE_PASSED → OPENING_PR` | M4 picks it up | Defined in M4 |
-| `OPENING_PR → AWAITING_MERGE` | PR created, or on re-entry the existing PR updated by pushing to its branch | Gate 2 email sent with the recomputed range |
+| `OPENING_PR → AWAITING_MERGE` | PR created, or on re-entry the existing PR updated by pushing to its branch | Gate 2 email sent with the hours to log |
 | `AWAITING_MERGE → FIXING` | `CHANGES <text>` | Owner-change counter +1 (limited by `maxOwnerChanges`, not by `maxFixCycles`) |
-| `AWAITING_MERGE → MERGING` | `APPROVE` (optionally `hours=<n>`, `slot=...`) | If hours or slot changed: recompute the range and re-pack before merging. An overlap with another fixed range never blocks the merge: the computed range is logged and the overlap is emailed to the owner. |
-| `MERGING → RESOLVED` | Merge succeeded and the ticket was updated | Ticket → **Resolved**; Completed Work = raw hours; Remaining Work = 0; final Finish Date; range → `logged`; worktree removed |
+| `AWAITING_MERGE → MERGING` | `APPROVE` (optionally `hours=<n>`) | The hours to log are taken from the reply, else the estimate (open item 7). |
+| `MERGING → RESOLVED` | Merge succeeded and the ticket was updated | Ticket → **Resolved**; Completed Work = raw hours; Remaining Work = 0; Finish Date (moved here from `SMOKE_PASSED` in M4) and the ticket's metrics recorded at this point; worktree removed |
 | Any non-terminal state except `BLOCKED` → `BLOCKED` | Run error, a shell run that changed anything outside its worktree (at once, no retry), more than `maxReviewRounds` review rounds (step `review-limit`; `RETRY` resets the counter), a failed smoke after `maxFixCycles` fix cycles (step `smoke-limit`; `RETRY` resets the counter), a smoke run that needs the owner (steps `smoke-login`, `smoke-browser`, `smoke-unverified`), an app that cannot be set up or started (steps `app-setup`, `app-start`, `app-port-busy`, after the retries) or not stopped (`app-orphan`, at once), a `CHANGES` reply beyond `maxOwnerChanges` (from `AWAITING_MERGE`), auth expired, reassigned during `MERGING` | Email the owner with the reason; nothing is released; the previous state and failed step are recorded |
 | `BLOCKED → <previous>` | Owner replies `RETRY` to the block email | Back to the state it was blocked in, failure cleared, and the event that failed is enqueued again (source `retry`, id `<ticket>:<block nonce>`, so dedupe never swallows a second `RETRY`). The block gate leaves the ticket's other gates open, so a replayed reply to them still validates. |
-| Any non-terminal state except `MERGING` and `BLOCKED` → `REASSIGNED` | Owner check failed: the ticket is no longer assigned to the owner | Range released, re-pack; worktree kept `workflow.worktreeRetentionDays` days; email the owner; terminal |
+| Any non-terminal state except `MERGING` and `BLOCKED` → `REASSIGNED` | Owner check failed: the ticket is no longer assigned to the owner | Nothing written; worktree kept `workflow.worktreeRetentionDays` days; email the owner; terminal |
 
 **In M1.** A ticket is blocked when its event fails on the last attempt (step `analyze`, or the event kind, e.g. `gate-reply` when a tracker write at `APPROVE` keeps failing) or is dead-lettered (step `dead-letter`). A failed sync of the agent's clone does not block during the first day of an outage: it pauses the worker instead (see Analyze); after that it blocks with step `sync-repo`. An event that fails its last attempt (or is dead-lettered) on a ticket that is already `BLOCKED`, is terminal, or is unknown is **abandoned**: the owner gets an `Event abandoned` notice and the log has `event.abandoned`, but no new `RETRY` gate opens (the existing block gate, if any, still works). Blocking opens a `block` gate: an email whose subject carries the gate token, so `RETRY` is validated like any reply (`ticket-agent reply <id> RETRY` with the local mailbox). A block email that fails to send is sent again on the next tick. A valid reply the ticket cannot take now (e.g. `APPROVE` while `BLOCKED`) is answered with a notice saying it was not applied and why.
 
@@ -379,7 +385,7 @@ NEW ─► ANALYZING ─► AWAITING_ESTIMATE ─┬─ answers ──► ANALYZ
 - One active `claude -p` run at a time (one worker per inbox).
 - A ticket waiting at a gate does not block the worker. The next ticket can be analyzed meanwhile.
 - Each ticket gets its own git worktree, so tickets never share a working tree.
-- Scaling to N workers means N concurrent runs over the same SQLite store and ledger. Do it only when the owner's approvals stop being the bottleneck.
+- Scaling to N workers means N concurrent runs over the same SQLite store. Do it only when the owner's approvals stop being the bottleneck.
 
 ## Gates and the email protocol
 
@@ -399,8 +405,8 @@ node dist/main.js reply <work-item-id> - < answers.txt     # multi-line answers 
 | | Gate 1 — Estimate | Gate 2 — Merge | Block |
 |---|---|---|---|
 | Subject | `[Ticket Agent] #<id> Estimate — <title> [tok:<nonce>]` | `[Ticket Agent] #<id> Ready to merge — <title> [tok:<nonce>]` | `[Ticket Agent] #<id> Blocked — <reason> [tok:<nonce>]` |
-| Body | Summary, approach, estimate in hours, **proposed range**, open questions, risks, sources read | PR link, review rounds, smoke-test screenshots, hours and **range to log** | What failed, the last run's output, how to fix it |
-| Accepted replies | `APPROVE` · `APPROVE slot=...` · free-text answers · `REJECT <reason>` | `APPROVE` · `APPROVE hours=<n>` · `APPROVE slot=...` · `CHANGES <text>` | `RETRY` |
+| Body | Summary, approach, **estimate in hours** (no date range), open questions, risks, sources read | PR link, review rounds, smoke-test screenshots, **hours to log** | What failed, the last run's output, how to fix it |
+| Accepted replies | `APPROVE` · free-text answers · `REJECT <reason>` (`APPROVE slot=...` is refused with a notice: no range is planned) | `APPROVE` · `APPROVE hours=<n>` · `CHANGES <text>` | `RETRY` |
 | Language | `language.owner`; keywords also accepted in that language | same | same |
 
 ### Reply validation
@@ -422,7 +428,7 @@ Gate email bodies show reply examples in a quoted, non-parseable form (e.g. `«A
 
 | Phase | Inputs | Output (structured JSON) |
 |---|---|---|
-| Analyze | Work item + user story, related mailbox threads, project repo code, Figma frames, `stack.summary` | `{summary, estimateHours, approach, questions[], risks[], sources[]}` |
+| Analyze | Work item + user story, related mailbox threads, project repo code, Figma frames, `stack.summary`, and the metrics of the last `workflow.calibrationTickets` completed tickets ([calibration](#ticket-metrics-and-estimate-calibration)) | `{summary, estimateHours, approach, questions[], risks[], sources[]}` |
 | Implement | Work item, approved analysis, the owner's answers, `stack.summary`, `stack.testCommands`, branch and base | Commits on the ticket branch; `{summary, unresolved[]}` |
 | Review | Work item, approach, `git diff <base>...HEAD` (cut at 60 000 chars) and its stat, results of `stack.testCommands` run by the orchestrator | `{findings[]}`, each `{severity, file, line, summary}` |
 | Fix | Blocking findings and failing tests (M2); failed criteria and blocking smoke issues (M3) or Gate 2 `CHANGES` text (M4) | Commits; `{summary, unresolved[]}` |
@@ -512,12 +518,33 @@ The smoke test checks the ticket's acceptance criteria in a real browser against
 | Login | The app uses the owner's interactive SSO login, which only the owner can do, in the Chrome profile the extension drives. `stopped: "login-required"` blocks at once (step `smoke-login`, `blockNow`: a retry cannot log in); the block email tells the owner to log in to the app at `baseUrl` in that profile, then reply `RETRY`. `browser-unavailable` (Chrome not running, the extension not connected) blocks at once with step `smoke-browser`. |
 | Data writes | The run may create, change and delete data in the development database the local app points to (owner decision 2026-12-08, see [Decisions already made](#decisions-already-made)); many criteria cannot be checked without saving something. |
 | Failed | If `fix_cycles` (already in the `tickets` table) is below `workflow.maxFixCycles`: `SMOKE_TESTING → FIXING`, counter +1, and the fix prompt gets the failed criteria with their evidence and the blocking issues instead of review findings (`work.fixSource = "smoke"`, with the cycle number in `work.smokeFixCycle`). Then `REVIEWING`, and a clean review brings it back to `SMOKE_TESTING` at the new HEAD. Review rounds keep counting across smoke cycles. Otherwise the ticket is blocked with step `smoke-limit` and the last smoke's failures; `RETRY` resets the counter and replays the smoke, which reuses the stored result and goes to `FIXING`, as `review-limit` does. |
-| Passed | A "Smoke passed" notice through the mailbox port (kind `smoke-passed`): branch, HEAD, base, commits, review rounds, fix cycles, tests, a per-criterion table (id, text, status, evidence), the `not-verified` criteria and non-blocking issues called out, the screenshots (with the local mailbox, links to the copied files; inline with Graph), the artifacts folder, and, in sandbox mode, that nothing was pushed. Notice first, then `SMOKE_TESTING → SMOKE_PASSED`, as with "Review clean": a crash in between sends it twice rather than not at all. A failed smoke sends no notice (*Start quiet*); the owner hears at a block or a pass. |
+| Passed | First the completion (v0.7): the owner check, the **Finish Date** written (the completion time, stored once in `work.completedAt` so a replay writes the same value; a failed write fails the event with step `finish-date`, and its replay reuses the stored verdict without a new smoke run), then the [ticket metrics](#ticket-metrics-and-estimate-calibration) recorded (never failing the event). Then a "Smoke passed" notice through the mailbox port (kind `smoke-passed`): branch, HEAD, base, commits, review rounds, fix cycles, tests, a per-criterion table (id, text, status, evidence), the `not-verified` criteria and non-blocking issues called out, the screenshots (with the local mailbox, links to the copied files; inline with Graph), the artifacts folder, and, in sandbox mode, that nothing was pushed. Notice first, then `SMOKE_TESTING → SMOKE_PASSED`, as with "Review clean": a crash in between sends it twice rather than not at all. A failed smoke sends no notice (*Start quiet*); the owner hears at a block or a pass. |
 | Replays | The verdict is stored with the HEAD it tested (`work.smoke`: head, `n`, verdict, criteria, issues, copied screenshots). A replay on the same HEAD with a stored `passed` or `failed` reuses it (`smoke.reused`) without starting the app or paying for a run. `stopped`, `unverified` and app failures are not stored, so a `RETRY` after the owner logs in or frees a port runs again. |
 | Screenshots | The `computer` screenshot with `save_to_disk: true` returns the saved file's path; where the extension saves is not known yet (open item 31). The model lists the paths; the orchestrator treats them as **untrusted**: it copies a file only if its real path (symlinks resolved, `lstat` a regular file) lies inside one of `app.smoke.screenshotDirs` (absolute; refused at startup if, compared as real paths with symlinks and junctions resolved, they overlap `data/`, the config or a credential path), it was last modified at or after the run started (an older image in the dir is not this run's: an injected model must not carry earlier files into the artifacts and the email), its first bytes are a PNG, JPEG or GIF signature, it is at most 5 MB, and fewer than 20 were copied for this run. Copies get fresh names (`shot-01.png`, …) under `artifacts/<ticket-id>/smoke-<n>/`; originals are left alone. Each skipped path is logged with its reason (`smoke.screenshot-skipped`: `outside-allowed-dirs`, `missing`, `not-an-image`, `too-large`, `too-many`, `older-than-run`). Missing screenshots never fail the smoke by themselves; the notice says how many were kept. |
 | Site permission | The extension's site permission must cover the `baseUrl` origin, and only it (see [Verified on the runner laptop](#verified-on-the-runner-laptop)). With `-p` nothing can answer a permission prompt, so this is the control for everything the guard cannot see: links the model clicks, a URL typed into the address bar through `computer`, a new tab that then loads another site, and redirects. The guard covers `navigate` only. |
 | Records | Every smoke run is a `runs` row (phase `smoke`; its result is the validated structured result, as for the other phases) and a line in the ticket's JSONL log (branch, HEAD, `n`, exit, subtype, turns, cost). The verdict, the counts per status, `stopped` and the screenshots kept are in `smoke.finished` and in the run's `result.json`. Log events: `app.setup-started`/`app.setup-finished`, `app.port-busy`, `app.started` (name, pid, seconds to healthy), `app.start-failed`, `app.exited`, `app.stopped`, `app.kill-failed`, `app.leftover-suspected`, `smoke.started`, `smoke.finished` (verdict and counts), `smoke.reused`, `smoke.not-reviewed`, `smoke.verdict-mismatch`, `smoke.screenshot-copied`, `smoke.screenshot-skipped`, `smoke.artifacts-failed`, `ticket.smoke-passed`, `ticket.smoke-failed` (fix cycle), `ticket.smoke-resumed`, and at startup `workflow.smoke-resumed` (count). |
 | Artifacts | `data/<owner-hash>/artifacts/<ticket-id>/smoke-<n>/` (`n` counts smoke runs of the ticket, from 1, `work.smokeRuns`): `result.json` (the validated result, the verdict and the HEAD; on a failed start or run, the error instead), `setup-<name>.log`, `app-<name>.log`, `shot-NN.<ext>`, `screenshots.json` (each listed path → copied name or skip reason). Under `data/`, so no model run can read or write them. Reused results point at the folder of the run that produced them. |
+
+## Ticket metrics and estimate calibration
+
+Each completed ticket gets one row of metrics, so the owner can compare estimates with what the work took, and the next analyses can calibrate their estimates on the same data (owner decisions 2026-12-08). Code: `src/core/metrics.ts` (pure derivation), `src/storage/metricsStore.ts` (table and reads), recorded by the workflow in `smokePassed`.
+
+| Aspect | Decision |
+|---|---|
+| When | When the ticket is completed: `SMOKE_PASSED` today (M3), the Gate 2 / Resolved point from M4. `completedAt` is the first `SMOKE_PASSED` (stored once in `work.completedAt`, reused by replays); M4 must clear it when a ticket re-enters work. Recorded after the Finish Date write and before the "Smoke passed" notice; a replay upserts the same row. |
+| Table | `ticket_metrics`, keyed by `ticket_id` (upsert): `title` (snapshot at completion: control, bidi and zero-width characters, newlines included, become spaces; at most 120 chars; the prompt and `status` read it, never the live ticket title), `estimate_hours`, `started_at`, `completed_at`, `elapsed_ms`, `analyze_ms`, `gate_wait_ms`, `implement_loop_ms`, `implement_window_ms`, `smoke_ms`, `prod_added`, `prod_deleted`, `test_added`, `test_deleted`, `files_changed`, `recorded_at` (migration 6). |
+| Estimate | The approved estimate: the analysis the owner approved (`tickets.analysis`). |
+| Elapsed | First analyze run's start (`runs.started_at`) → completion (`work.completedAt`), **including** the owner's gate waits. |
+| Analyze | Sum of the finished analyze runs (every answer round). |
+| Owner gate wait | The union (overlapping waits count once, e.g. a block gate opened while the estimate gate is still open), minus the union of the finished model runs (an answered estimate gate is consumed only after the re-analysis run, which is not owner wait), and cut at completion, over every gate the owner answered (reply kind `approve`, `reject`, `answers`, `retry`, `changes`), of gate opened (`approvals.sent_at`, written when the gate row is created, just before the email) → reply consumed (`approvals.consumed_at`). Gates the agent closed itself (superseded, reassigned) are not waits. |
+| Implement loop (`implement_loop_ms`) | Model run time: sum of the finished implement, review and fix runs. The figure to compare with the lines of code. |
+| Implement window (`implement_window_ms`) | First implement run's start → the last smoke run's start, minus the earlier smoke runs and the owner waits (their union) inside that window. Beyond the runs it covers the test commands and the app setup before each smoke run (neither has its own record), so its gap over `implement_loop_ms` shows time lost to the environment. |
+| Smoke | Sum of the finished smoke runs. |
+| Missing data | A phase the database has nothing on is stored as null, never estimated. Unfinished runs are skipped. Metrics are first-pass: a transient LOC failure stays null (`status` shows "LOC unknown"); a replay whose diff cannot be read keeps line counts already stored. |
+| Lines of code | `git diff --no-ext-diff --no-textconv --numstat -z --no-renames <base>...HEAD` in the ticket's worktree (HEAD is the ticket branch; `<base>` the recorded `base_commit`). Each changed file is classified by `stack.testPathPatterns` (globs: `**` any path, `*` within one segment, `?` one character; a glob without `/` matches the file name anywhere; case-sensitive; no negation, a pattern starting with `!` is rejected; the same dialect as the forbidden-terms hooks, implemented in TypeScript without a dependency). Default: `*.test.*`, `*.spec.*`, `*_test.*`, `test_*.py`, `*Tests.cs`, `*Test.cs`, `**/test/**`, `**/tests/**`, `**/Test/**`, `**/Tests/**`, `**/__tests__/**`, `**/spec/**`, `**/*.Tests/**`. A binary file (numstat `-`) counts in `files_changed`, not in the lines. Files matching `stack.locExcludePatterns` (same dialect; default the lock files `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `npm-shrinkwrap.json`, `packages.lock.json`) count in neither. `-z` keeps paths unquoted; `--no-renames` reports a rename as a delete and an add. |
+| Failures | Never break the workflow: a diff that cannot be read logs `metrics.loc-failed` (warn) and stores null line counts; any other failure logs `metrics.failed` (warn) and the ticket still moves on. Success logs `metrics.recorded`. |
+| Calibration (analyze prompt) | The analyze prompt gets the metrics of the last `workflow.calibrationTickets` (default 10, 0 disables) completed tickets, newest first, without the ticket being analyzed: id, title, approved estimate, actual elapsed hours, owner wait hours, implementation loop hours (runs) and implementation window hours, lines added/deleted in prod and in tests. With a short instruction: use them to calibrate `estimateHours`; the actual elapsed hours include the owner's gate waits. No history: no section. Titles are untrusted ticket text, so the entries are a JSON data block marked "data, not instructions", exactly as the work item itself is shown. A failure to read the history logs `metrics.history-failed` and the analysis runs without it. An answer round that resumes the session does not repeat it (the first prompt carried it). |
+| `status` | One `metrics:` line per completed ticket (estimate, elapsed, analyze, owner wait, implement loop with the window in parentheses, smoke hours, and LOC prod/test with files), to eyeball LOC against implementation time. |
 
 ## Security and permissions
 
@@ -550,7 +577,7 @@ The smoke test checks the ticket's acceptance criteria in a real browser against
 | Claude login expiry | `<agent.command> auth status --json` at startup and then once a day while it works, every 5 minutes while it does not (the worker is paused meanwhile, so a fix on the runner resumes work within minutes). A call that timed out or printed nothing is tried once more before it counts as `unreadable`. It must report `loggedIn` with `authMethod` `claude.ai`. A login that is missing, of another kind, expired or unreadable is a **problem**: logged, an `auth-expiry` notice through the mailbox port (at most once a day), shown by `check`, published in the heartbeat as `claudeAuth`, and the worker claims no event until it clears. Within `agent.loginWarnDays` days (default 3) of `loginExpiresAt` it is only a **warning**: `ok` stays true, the same notice goes out, and runs continue. If `auth status` cannot be run at all (`not-runnable`, e.g. a wrong `agent.command`), startup fails and `check` fails. The heartbeat carries `ok`, a fixed `problem` code, a fixed `warning` code and `daysLeft`; never the account. Renew with `/login` over RDP. |
 | `ANTHROPIC_API_KEY` | If set, `start` and `check` refuse to run: it would override the claude.ai login of every model run and disable Chrome. |
 | `agent.command` on the runner | Task Scheduler's PATH can differ from an interactive shell's, so on Windows startup requires the full path of an existing `claude.exe` (`where.exe claude`): a bare name, a `.cmd`/`.bat` shim (it needs a shell) or a missing file stops startup. The bare default `claude` is accepted only off Windows. |
-| `status` | Opens the state database read-only and never migrates it: a database older than the build says to start the agent once; a newer one says to upgrade. |
+| `status` | Lists each ticket with its state, open gate, sandbox writes and, once completed, one metrics line (estimate, elapsed, analyze, owner wait, implement loop and smoke hours, lines of code prod/test, files), so estimates can be compared with what the work took. Opens the state database read-only and never migrates it: a database older than the build says to start the agent once; a newer one says to upgrade. |
 | Runner setup | Disable sleep and hibernation on the runner (power plan, on AC and battery) at least while `schedule.runWindow` is active: a sleeping host stops polling and kills any run in progress. |
 | Reboot or logoff | Task Scheduler restarts the orchestrator at logon. With `schedule.startupEmail`, a "running" notice is sent once each time the process starts (with the local mailbox: a file in `outbox/`). A daily notice at `schedule.runWindow.start`, whether or not the process restarted, is not built yet (open item 24); until then the [heartbeat](#heartbeat) is how an absence shows up. The agent cannot report its own absence. |
 | Shutdown | `stop()` stops the poller and the worker. The worker waits for the event in progress at most 2 minutes; past that bound every child it started (model run, git, `auth status`, from M3 the app's processes) is killed as a tree (each runner carries an `AbortSignal`; `taskkill /T /F` on Windows, the process group elsewhere) and the event is neither completed nor failed (`event.abandoned-at-stop`): it is postponed with its attempt given back, so restarts during a long phase never burn attempts (if the database is already closing, its lease, or `releaseClaims` at the next start, hands it out again), and handlers are idempotent. A run whose kill did not make the process exit settles after a short grace period flagged `killFailed`: the model run's error and record say so and the log has `run.kill-failed` (the git equivalent is `clone.kill-failed`), so an orphan is visible. An `auth status` check aborted by shutdown changes nothing: no retry, no status change, no notice. Then the heartbeat publishes `stopped`, the database closes and the lock is freed. A startup that fails after the poller or worker started stops them before closing the database. |
@@ -614,6 +641,8 @@ Set `--max-age` to about twice `heartbeat.intervalSeconds`. Outside the run wind
 - M2: a clean review parks the ticket in `SMOKE_TESTING` with a "Review clean" notice until M3 (superseded by M3, below).
 - M3 (2026-12-08): the smoke run **may save data freely** in the development database the local app points to. Why: most acceptance criteria (create, edit, approve something) cannot be checked read-only. Residual risk accepted: a prompt-injected run acts with the owner's logged-in session on a shared development database (see [Security and permissions](#security-and-permissions)).
 - M3 (2026-12-08): app setup and start failures block after the retries (`app-setup`, `app-start`) instead of going to a fix: compile errors are already caught by `stack.testCommands` before review, so a start failure is most likely the environment. App secrets stay in the app's own local store, never in `app.*.env`.
+- v0.7 (2026-12-08): **no date range at Gate 1** for this profile. Gate 1 shows the estimate in hours; `APPROVE` sets the ticket Active and writes Original Estimate and Start Date (the approval time), never a Finish Date; the Finish Date is written at completion (`SMOKE_PASSED` until M4, then Gate 2 / Resolved). Range planning is retired for this profile ([Time-slot planner](#time-slot-planner)).
+- v0.7 (2026-12-08): **per-ticket metrics** at completion, and **calibration by history in the analyze prompt** (the last `workflow.calibrationTickets` completed tickets, as data). See [Ticket metrics and estimate calibration](#ticket-metrics-and-estimate-calibration).
 - M3: the app is started from the ticket's worktree with command lists from config; a port already in use is refused, never freed by killing; a passed smoke parks the ticket in `SMOKE_PASSED` with a "Smoke passed" notice until M4; `not-verified` criteria are allowed in a pass and listed for the owner.
 
 ## Open items
@@ -630,7 +659,7 @@ Set `--max-age` to about twice `heartbeat.intervalSeconds`. Outside the run wind
 | 11 | Check which headers Graph returns on self-sent mail inside the tenant, to finalize reply validation rule 3 | M1 |
 | 12 | Mostly done: model runs read only their working directory (cwd-scoped allow rules, `dontAsk`, no inherited settings), get deny rules on `data/**` and the config, no shell (except implement and fix from M2, with the guard hook; open items 27 and 28), and a working directory that may not overlap them (see [Phases](#phases-each-one-is-a-claude--p-run)); verified on macOS. Still to verify **on the runner**: the Windows form of the rule paths (`//c/...`), with the same canary test (inside the clone readable; `data/`, a sibling directory and the user profile refused). The explicit credential deny rules (and the `Grep`/`Glob` deny forms) are unit-tested only; verify them live on both platforms with a canary under `~/.ssh`-like paths. Add to the same canary test: (a) a symlink committed inside the clone that points to a canary outside it must be refused; (b) confirm that `--setting-sources ""` (an empty argv element) is accepted and honored by the CLI version installed on the Windows runner. A DPAPI blob still decrypts for any other process of the same Windows user. | M1 on the runner |
 | 13 | Re-verify the `gh` identity (`gh api user` = `owner.githubAccount`) immediately before every code-host write (push, PR, merge), not only at startup: the active account can change while the orchestrator runs. M2 makes no code-host write. | M4 |
-| 20 | Planner: re-pack, pins read back from the tracker, `slot=` and the overlap email (see [Time-slot planner](#time-slot-planner)). | M1 follow-up |
+| 20 | Planner: re-pack, pins read back from the tracker, `slot=` and the overlap email (see [Time-slot planner](#time-slot-planner)). Moot while range planning is retired for this profile (v0.7). | Only a profile with planned ranges |
 | 21 | Locale files (`locales/<lang>.json`): keywords exist in code for `en` and `es`; email templates are English only. | M1 follow-up |
 | 23 | Live mode needs a PAT with **Work Items: Read & write**; the runner has a read-only one. Sandbox needs no change. | Live M1 |
 | 24 | Daily "running" notice at `schedule.runWindow.start` on each run day (today `startupEmail` sends one per process start); `startupGraceMinutes` is reserved for it. | M5 |
@@ -652,8 +681,8 @@ Set `--max-age` to about twice `heartbeat.intervalSeconds`. Outside the run wind
 | # | Delivers | Done when |
 |---|---|---|
 | M0 | Orchestrator skeleton, ports + first adapters, config schema and split, forbidden-terms pre-commit hook, SQLite inbox, work-item poller (read-only), DevOps and `gh` identity checks, Task Scheduler setup, outbound heartbeat | A new assignment appears in the inbox within `polling.intervalSeconds` |
-| M1 | Sandbox mode, local mailbox (Graph + `/me` once consented), the agent's own clone, analyze phase at the base branch, Claude login check, time-slot planner (allocation; re-pack, pins and `slot=` pending), Gate 1 email, reply validation, `APPROVE`/`REJECT`/answers handling, first ticket writes (Active, Original Estimate, Start/Finish), `REASSIGNED`, startup notice, inbox hardening, 429 handling (Retry-After capped at 1 h), `BLOCKED` + `RETRY` gate, dead letters reported | Approving a real estimate sets the ticket Active with a non-overlapping range (in sandbox: recorded); answers trigger re-analysis |
+| M1 | Sandbox mode, local mailbox (Graph + `/me` once consented), the agent's own clone, analyze phase at the base branch, Claude login check, time-slot planner (allocation; re-pack, pins and `slot=` pending; retired for this profile in v0.7, see [Time-slot planner](#time-slot-planner)), Gate 1 email, reply validation, `APPROVE`/`REJECT`/answers handling, first ticket writes (Active, Original Estimate, Start/Finish), `REASSIGNED`, startup notice, inbox hardening, 429 handling (Retry-After capped at 1 h), `BLOCKED` + `RETRY` gate, dead letters reported | Approving a real estimate sets the ticket Active with a non-overlapping range (in sandbox: recorded); answers trigger re-analysis |
 | M2 | Worktrees from the agent's clone under `workspace/`, implement + review/fix loop with `stack.testCommands` run by the orchestrator, the shell isolation layers (push block in the clone, model environment without credentials, guard hook, verification after each run), "Review clean" notice, `BLOCKED`/`RETRY` for the new phases (the mechanism ships in M1) | A real ticket reaches a clean review (built and verified on macOS; open item 27 on the runner) |
-| M3 | `AppRunner` from config (setup, start with env maps and health checks, port check, tree kill, verification around it), smoke phase in Chrome (dedicated profile) against the acceptance criteria of the ticket and its parent, deterministic verdict, smoke → fix → review → smoke loop bounded by `maxFixCycles`, `SMOKE_PASSED` with the "Smoke passed" notice, screenshot copying, startup enqueue for tickets parked in `SMOKE_TESTING` | A real ticket on the runner goes from a clean review through a smoke run to `SMOKE_PASSED` (in sandbox mode), with a per-criterion result and at least one screenshot under `artifacts/<ticket-id>/smoke-<n>/`, and the app's ports are free afterwards; open items 31–36 checked |
-| M4 | PR, Gate 2, idempotent merge, Resolved, hours and range logging | One ticket end-to-end with only two approvals |
+| M3 | `AppRunner` from config (setup, start with env maps and health checks, port check, tree kill, verification around it), smoke phase in Chrome (dedicated profile) against the acceptance criteria of the ticket and its parent, deterministic verdict, smoke → fix → review → smoke loop bounded by `maxFixCycles`, `SMOKE_PASSED` with the "Smoke passed" notice, screenshot copying, startup enqueue for tickets parked in `SMOKE_TESTING`; v0.7: Finish Date and ticket metrics at `SMOKE_PASSED`, calibration history in the analyze prompt | A real ticket on the runner goes from a clean review through a smoke run to `SMOKE_PASSED` (in sandbox mode), with a per-criterion result and at least one screenshot under `artifacts/<ticket-id>/smoke-<n>/`, and the app's ports are free afterwards; open items 31–36 checked |
+| M4 | PR, Gate 2, idempotent merge, Resolved, hours logging; the Finish Date and the ticket metrics move from `SMOKE_PASSED` to this point | One ticket end-to-end with only two approvals |
 | M5 | Hardening: auth-expiry alert, daily digest, reboot recovery, metrics | One week unattended with no silent failure |

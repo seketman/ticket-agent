@@ -2,7 +2,7 @@
 
 An always-on agent built on Claude Code that works the tickets assigned to one developer: it analyzes, estimates, implements, reviews, smoke tests, opens the PR, merges, resolves the ticket and logs the hours. The developer approves at two gates by email.
 
-**Status:** milestone M3 built and tested on macOS, not yet run on the runner; sandbox mode with a local mailbox. The orchestrator proves the owner's identity, polls Azure DevOps for new assignments into a durable SQLite inbox, analyzes each one with Claude Code in its own clone of the repo, proposes an estimate and a time range at Gate 1 (an email written as a file), and on `APPROVE` makes the first ticket writes, which sandbox mode records locally instead of sending. It then implements the ticket in its own git worktree, runs the configured tests, reviews the change and fixes the findings until a review comes back clean, then starts the app from that worktree and smoke tests the acceptance criteria in Chrome, and tells you when the smoke test passes. Nothing is pushed: PR and merge come in later milestones.
+**Status:** milestone M3 built and tested on macOS, not yet run on the runner; sandbox mode with a local mailbox. The orchestrator proves the owner's identity, polls Azure DevOps for new assignments into a durable SQLite inbox, analyzes each one with Claude Code in its own clone of the repo, proposes an estimate in hours at Gate 1 (an email written as a file; no date range), and on `APPROVE` makes the first ticket writes (Active, Original Estimate, Start Date), which sandbox mode records locally instead of sending. It then implements the ticket in its own git worktree, runs the configured tests, reviews the change and fixes the findings until a review comes back clean, then starts the app from that worktree and smoke tests the acceptance criteria in Chrome, and, when the smoke test passes, writes the Finish Date, records the ticket's metrics (durations, lines of code) and tells you. The last completed tickets' metrics calibrate the next estimates. Nothing is pushed: PR and merge come in later milestones.
 
 - Design: [docs/design.md](docs/design.md)
 - Tools: Azure DevOps, GitHub, Microsoft 365 (Graph), Figma, Chrome, Claude Code. Each one sits behind an adapter, chosen by config.
@@ -70,10 +70,10 @@ Startup refuses to run if the config is invalid, the PAT is expired, the DevOps 
 
 ### Sandbox runs with the local mailbox
 
-`sandbox` is required (no default), so live mode is never reached by leaving it out; `start` logs the mode and `check` and `status` print it. With `"sandbox": true` and `"mailbox": { "adapter": "local", ... }` the agent analyzes new assignments, proposes a range and opens Gate 1, but writes nothing to the tracker: every write is recorded in the state database instead. Gate emails are files under `data/<owner-hash>/mailbox/outbox/` (open the `.html` in a browser). With a `graph` mailbox the workflow stays off and the agent only polls, as in M0.
+`sandbox` is required (no default), so live mode is never reached by leaving it out; `start` logs the mode and `check` and `status` print it. With `"sandbox": true` and `"mailbox": { "adapter": "local", ... }` the agent analyzes new assignments, proposes an estimate and opens Gate 1, but writes nothing to the tracker: every write is recorded in the state database instead. Gate emails are files under `data/<owner-hash>/mailbox/outbox/` (open the `.html` in a browser). With a `graph` mailbox the workflow stays off and the agent only polls, as in M0.
 
 ```sh
-node dist/main.js status                     # read-only: tickets, states, ranges, open gates, recorded sandbox writes
+node dist/main.js status                     # read-only: tickets, states, open gates, metrics, recorded sandbox writes
 node dist/main.js reply 123 APPROVE           # answer the open gate of work item 123
 node dist/main.js reply 123 "REJECT duplicate"
 node dist/main.js reply 123 - < answers.txt   # free-text answers (multi-line) trigger a new analysis (at most workflow.maxAnswerRounds)

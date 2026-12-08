@@ -23,7 +23,6 @@ function adapters(devopsUser: string | Error, ghLogin: string | Error, missing: 
       getWorkItem: async () => {
         throw new Error('not used');
       },
-      getRange: async () => null,
     },
     codeHost: {
       activeLogin: async () => {
