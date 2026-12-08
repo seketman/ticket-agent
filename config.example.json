@@ -37,7 +37,19 @@
       "baseBranch": "develop",
       "protectedBranches": ["develop", "qa", "main"],
       "protectedRemotes": ["<remote-that-must-never-be-pushed-to>"],
-      "branchPattern": "reqs/{id}_{slug}"
+      "branchPattern": "reqs/{id}_{slug}",
+      "slugSeparator": "-"
+    },
+    "pullRequest": {
+      "titleTemplate": "AB#{storyId} - {storyTitle}",
+      "bodyTemplate": "{storyUrl}\n\n{taskUrl}\n\n{summary}",
+      "reassertMinutes": 5,
+      "settleSeconds": 90
+    },
+    "merge": {
+      "method": "squash",
+      "subjectTemplate": "{prTitle} (#{prNumber})",
+      "bodyTemplate": "{commits}"
     }
   },
   "mailbox": {

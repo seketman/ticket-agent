@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Logger } from '../../logging/logger.js';
-import type { TimeRange, WorkItemWriter } from '../../core/ports.js';
+import type { WorkItemWriter } from '../../core/ports.js';
 
 export interface SandboxWrite {
   id: number;
@@ -34,8 +34,8 @@ export class SandboxWorkItemWriter implements WorkItemWriter {
     this.record(id, 'writeFinishDate', { finishDate });
   }
 
-  async logCompletedWork(id: number, hours: number, range: TimeRange): Promise<void> {
-    this.record(id, 'logCompletedWork', { hours, ...range });
+  async logCompletedWork(id: number, hours: number): Promise<void> {
+    this.record(id, 'logCompletedWork', { hours, remainingWork: 0 });
   }
 
   async addComment(id: number, markdown: string): Promise<void> {

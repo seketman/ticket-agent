@@ -853,7 +853,7 @@ describe('Worker.stop', () => {
       handle: () => new Promise<void>((_resolve, reject) => (abortRun = () => reject(new Error('run aborted')))),
       pollReplies: async () => 0,
       ticketIdOf: () => '40',
-      blockTicket: async () => {},
+      blockTicket: async () => true,
       repoSyncCount: 0,
     };
     let aborted = 0;

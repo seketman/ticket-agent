@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import type { EventEmitter } from 'node:events';
 import { appendFileSync, existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
@@ -10,6 +11,8 @@ import { AzureDevOpsWorkItemReader } from './adapters/azure-devops/workItemReade
 import { AzureDevOpsWorkItemWriter } from './adapters/azure-devops/workItemWriter.js';
 import { LocalMailbox, localMailboxPaths } from './adapters/local/mailbox.js';
 import { SandboxWorkItemWriter } from './adapters/sandbox/workItemWriter.js';
+import { SandboxCodeHost } from './adapters/sandbox/codeHost.js';
+import { GhCodeHost } from './adapters/github/codeHost.js';
 import { checkGuard, credentialPaths, guardCommand, modelEnvironment, runClaude, type ProtectedPaths, type RunGuard } from './core/claude.js';
 import { CommandAppRunner } from './adapters/app/commandAppRunner.js';
 import { isInside, safeId, segmentMatcher, splitDirPattern } from './core/pathUtil.js';
@@ -18,7 +21,8 @@ import { TicketWorktrees } from './adapters/git/worktrees.js';
 import { runTestCommands } from './core/testRunner.js';
 import { assertNoApiKey, ClaudeAuthMonitor, type ClaudeAuthStatus } from './core/claudeAuth.js';
 import { Worker } from './core/worker.js';
-import { type PreparedRepo, SHELL_NEEDS_SANDBOX, TicketWorkflow } from './core/workflow.js';
+import { type CodeHostDeps, type PreparedRepo, SHELL_NEEDS_SANDBOX, TicketWorkflow } from './core/workflow.js';
+import { githubRepoOf, protectedRemoteRefusal } from './core/codeHostText.js';
 import { MINUTE_MS } from './core/time.js';
 import type { RunWindow } from './core/runWindow.js';
 import { GhIdentity } from './adapters/github/ghIdentity.js';
@@ -314,7 +318,7 @@ export function buildWorker({
   );
   const worktrees = new TicketWorktrees(
     (command, args, options = {}) => baseRun(command, args, { ...options, env: gitEnv }),
-    { cloneDir: paths.clone, worktreesDir: paths.worktrees, workspaceRoot: paths.workspace, remote },
+    { cloneDir: paths.clone, worktreesDir: paths.worktrees, workspaceRoot: paths.workspace, remote, protectedBranches: [baseBranch, ...config.codeHost.git.protectedBranches] },
     logger,
   );
   // Layer 2 of the push block: model runs and the tests they wrote get no credentials and no credential helper.
@@ -326,6 +330,31 @@ export function buildWorker({
     branches: [baseBranch, ...config.codeHost.git.protectedBranches],
     remote,
     home: homedir(),
+  };
+  // M4: the code host. Sandbox mode records pushes, PRs, merges and issue edits locally (like tracker writes);
+  // live mode uses gh and git. Either way the gh identity is re-verified before every write.
+  const pushUrl = config.codeHost.git.pushUrl ?? cloneCfg.url;
+  const protectedUrls = cloneCfg.reference ? protectedRemoteUrls(cloneCfg.reference, config.codeHost.git.protectedRemotes, logger, (repo, key) => gitConfigGetAll(repo, key, gitEnv)) : [];
+  const pushProblem = protectedRemoteRefusal(pushUrl, config.codeHost.git.protectedRemotes, protectedUrls);
+  if (pushProblem) throw new StartupError(`codeHost.git.pushUrl (or codeHost.clone.url): ${pushProblem}.`);
+  const pushRepo = githubRepoOf(pushUrl);
+  // A github.com URL whose path is not exactly codeHost.repo (another repository, extra path segments, none) is refused.
+  if (pushRepo !== null && pushRepo !== config.codeHost.repo.toLowerCase()) {
+    throw new StartupError(`codeHost.git.pushUrl (or codeHost.clone.url) points at "github.com/${pushRepo}", not codeHost.repo "${config.codeHost.repo}".`);
+  }
+  const codeHost: CodeHostDeps = {
+    identity: adapters.codeHost,
+    host: config.sandbox
+      ? new SandboxCodeHost(db, config.codeHost.repo, logger)
+      : new GhCodeHost({
+          repo: config.codeHost.repo,
+          gh: run,
+          git: (command, args, options = {}) => baseRun(command, args, { ...options, env: gitEnv }),
+          workspaceRoot: paths.workspace,
+        }),
+    pushUrl,
+    protectedUrls,
+    signal: shutdown.signal,
   };
   const workflow = new TicketWorkflow({
     config,
@@ -350,6 +379,7 @@ export function buildWorker({
         signal: shutdown.signal,
       },
     },
+    codeHost,
     runLog: (ticketId, record) => {
       mkdirSync(paths.logs, { recursive: true });
       appendFileSync(path.join(paths.logs, `${safeId(ticketId)}.jsonl`), JSON.stringify({ ts: new Date().toISOString(), ...record }) + '\n');
@@ -394,6 +424,37 @@ export function buildWorker({
   if (!config.sandbox) logger.warn('workflow.shell-phases-disabled', { reason: SHELL_NEEDS_SANDBOX });
   logger.info('workflow.ready', { sandbox: config.sandbox, mailbox: 'local', base: `${remote}/${baseBranch}` });
   return { worker, workflow, mailbox, authMonitor, heartbeat };
+}
+
+/**
+ * The URLs the protected remotes have in the reference clone (the owner's
+ * own clone, only read): a push URL equal to one of them is refused even when
+ * protectedRemotes lists names only. Read with `git config --get-all`, which
+ * runs no program; a name that cannot be read is logged and skipped.
+ */
+export function protectedRemoteUrls(reference: string, names: readonly string[], logger: Pick<Logger, 'warn'>, exec: (repo: string, key: string) => string[]): string[] {
+  const urls: string[] = [];
+  for (const name of names) {
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) continue; // a URL, compared as it is
+    for (const key of [`remote.${name}.url`, `remote.${name}.pushurl`]) {
+      try {
+        urls.push(...exec(reference, key));
+      } catch (err) {
+        logger.warn('codehost.protected-remote-unreadable', { remote: name, ...errorFields(err) });
+      }
+    }
+  }
+  return urls;
+}
+
+/** `git config --get-all <key>` in `repo` (synchronous: read once at startup), with the orchestrator's git environment. */
+export function gitConfigGetAll(repo: string, key: string, env: NodeJS.ProcessEnv): string[] {
+  const res = spawnSync('git', ['-C', repo, 'config', '--get-all', key], { encoding: 'utf8', timeout: 30_000, env, windowsHide: true });
+  if (res.error) throw res.error;
+  // Exit 1: the key is not set.
+  if (res.status === 1) return [];
+  if (res.status !== 0) throw new Error(`git config --get-all ${key} failed (exit ${res.status})`);
+  return res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 }
 
 /**
@@ -550,6 +611,15 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
     if (built) {
       const resumed = built.workflow.resumeSmokeTesting();
       if (resumed) logger.info('workflow.smoke-resumed', { count: resumed });
+      // M4, open item 37: in live mode, progress that exists only in the sandbox is blocked until RETRY redoes it for real
+      // (before the parked tickets below are resumed, so none of them goes on from sandbox records).
+      const carried = await built.workflow.blockSandboxCarryover();
+      if (carried) logger.warn('workflow.sandbox-carryover', { count: carried });
+      // M4: tickets M3 parked in SMOKE_PASSED (and any OPENING_PR without an event) go on to the pull request.
+      const parked = built.workflow.resumeParked();
+      if (parked) logger.info('workflow.pr-resumed', { count: parked });
+      const swept = await built.workflow.sweepResolvedWorktrees();
+      if (swept) logger.info('workflow.worktrees-swept', { count: swept });
     }
     logger.info('orchestrator.mode', {
       mode: config.sandbox ? 'sandbox' : 'live',

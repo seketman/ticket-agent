@@ -4,6 +4,7 @@ import type { ReviewRecord } from '../storage/ticketStore.js';
 import type { OutgoingMail } from './ports.js';
 import type { SmokeRecord } from './smoke.js';
 import { gateToken, type Keyword } from './replies.js';
+import { HOUR_MS } from './time.js';
 
 export interface Gate1Input {
   subjectPrefix: string;
@@ -76,9 +77,8 @@ export function blockEmail(input: BlockEmailInput): OutgoingMail {
   return { subject: blockSubject(input.subjectPrefix, input.ticket.id, input.ticket.title, input.nonce), body };
 }
 
-export interface SmokePassedInput {
-  subjectPrefix: string;
-  ticket: { id: string; title: string; url: string };
+/** What the ticket went through before Gate 2: the reviewed, smoke-tested branch. */
+export interface WorkSummaryInput {
   branch: string;
   base: string;
   head: string;
@@ -91,15 +91,14 @@ export interface SmokePassedInput {
   smoke: SmokeRecord;
   /** Screenshots the run listed but the orchestrator did not copy. */
   screenshotsSkipped: number;
-  sandbox: boolean;
 }
 
 /**
- * The owner's notice that a ticket passed its smoke test (M3's end): the
- * per-criterion result with evidence, the criteria to check by hand, the
- * screenshots, and what the clean review found. Not a gate: M4 opens the PR.
+ * The smoke result (per criterion with evidence, the criteria to check by
+ * hand, the screenshots), the commits, the review and the tests: the content
+ * M3's "Smoke passed" notice had, now part of Gate 2.
  */
-export function smokePassedEmail(input: SmokePassedInput): OutgoingMail {
+function workSummarySections(input: WorkSummaryInput): string[] {
   const { smoke, review } = input;
   const e = escapeHtml;
   const rows = smoke.criteria
@@ -116,21 +115,74 @@ export function smokePassedEmail(input: SmokePassedInput): OutgoingMail {
   const tests = review.tests.length
     ? `<ul>${review.tests.map((t) => `<li><code>${e(t.command)}</code>: ${t.passed ? 'passed' : 'failed'}</li>`).join('')}</ul>`
     : '<p><em>No test commands are configured.</em></p>';
-  const body = [
-    input.sandbox ? '<p><strong>Sandbox mode:</strong> nothing was pushed and no work-item write was sent.</p>' : '',
-    `<p><a href="${e(input.ticket.url)}">#${e(input.ticket.id)} ${e(input.ticket.title)}</a>: the smoke test passed (run ${smoke.n}).</p>`,
-    `<p>Branch <code>${e(input.branch)}</code> at <code>${e(input.head.slice(0, 12))}</code>, from ${e(input.base)}, in <code>${e(input.worktree)}</code>. Nothing was pushed; M4 will open the pull request.</p>`,
+  return [
+    `<p>Branch <code>${e(input.branch)}</code> at <code>${e(input.head.slice(0, 12))}</code>, from ${e(input.base)}, in <code>${e(input.worktree)}</code>.</p>`,
+    `<h4>Smoke test (run ${smoke.n}): passed</h4>`,
     smoke.derived ? '<p><strong>No acceptance criteria were found</strong> on the ticket or its parent: the criteria below were derived from the description and the approach.</p>' : '',
-    `<h4>Acceptance criteria</h4><table border="1" cellpadding="4"><tr><th>Id</th><th>Criterion</th><th>Status</th><th>Evidence</th></tr>${rows}</table>`,
+    `<table border="1" cellpadding="4"><tr><th>Id</th><th>Criterion</th><th>Status</th><th>Evidence</th></tr>${rows}</table>`,
     unverified.length ? `<h4>Check by hand</h4><p>Not verified in the browser:</p><ul>${unverified.map((c) => `<li>${e(c.id)}: ${e(c.text)} — ${e(c.evidence)}</li>`).join('')}</ul>` : '',
     issues.length ? `<h4>Other issues (not blocking)</h4><ul>${issues.map((i) => `<li>${e(i.summary)}</li>`).join('')}</ul>` : '',
     `<h4>Screenshots</h4>${shots}${input.screenshotsSkipped ? `<p>${input.screenshotsSkipped} listed screenshot(s) were not kept (see screenshots.json).</p>` : ''}`,
     `<p>Artifacts: <code>${e(smoke.artifactsDir)}</code></p>`,
     `<h4>Commits</h4>${input.commits.length ? `<ul>${input.commits.map((c) => `<li><code>${e(c)}</code></li>`).join('')}</ul>` : '<p><em>None.</em></p>'}`,
-    `<h4>Review</h4><p>Clean after ${input.reviewRounds} review fix round(s) and ${input.fixCycles} smoke fix cycle(s). Remaining findings: ${review.findings.length}.</p>`,
+    `<h4>Review</h4><p>Clean after ${input.reviewRounds} review round(s) with findings and ${input.fixCycles} smoke fix cycle(s). Remaining findings below the threshold: ${review.findings.length}.</p>`,
     `<h4>Tests</h4>${tests}`,
+  ];
+}
+
+export interface Gate2Input extends WorkSummaryInput {
+  subjectPrefix: string;
+  ticket: { id: string; title: string; url: string };
+  pr: { number: number; url: string; title: string };
+  /** The measured hours to log and how they were computed. */
+  hours: { hours: number; start: string; end: string; ms: number };
+  /** The CHANGES replies so far, and the limit. */
+  ownerChanges: { used: number; max: number };
+  /** The block that will be appended to the tracking issue after the merge, or null when none is configured. */
+  tracking: { issue: string; preview: string } | null;
+  /** True when the PR's title or body could not be seen stable after a repository workflow rewrote them. */
+  textUnsettled: boolean;
+  /** The ticket's code-host progress was made in sandbox mode and redone live (open item 37). */
+  sandboxCarryover?: boolean;
+  nonce: string;
+  keywords: Array<Record<Keyword, string>>;
+  sandbox: boolean;
+}
+
+export function gate2Subject(prefix: string, id: string, title: string, nonce: string): string {
+  return `${prefix} #${id} Ready to merge — ${title} ${gateToken(nonce)}`;
+}
+
+/**
+ * Gate 2: the pull request, what the ticket went through (review rounds, fix
+ * cycles, the smoke result with screenshots), the hours to log as measured,
+ * and the tracking-issue block preview. One APPROVE authorizes the squash
+ * merge, the tracker writes and the tracking-issue edit.
+ */
+export function gate2Email(input: Gate2Input): OutgoingMail {
+  const e = escapeHtml;
+  const approve = input.keywords.map((k) => `«${k.approve}»`).join(' / ');
+  const withHours = input.keywords.map((k) => `«${k.approve} hours=&lt;n&gt;»`).join(' / ');
+  const changes = input.keywords.map((k) => `«${k.changes} &lt;what to change&gt;»`).join(' / ');
+  const measured = (input.hours.ms / HOUR_MS).toFixed(2);
+  const body = [
+    input.sandbox ? '<p><strong>Sandbox mode:</strong> nothing was pushed or merged on the code host and no work-item write was sent; they are only recorded locally.</p>' : '',
+    `<p><a href="${e(input.ticket.url)}">#${e(input.ticket.id)} ${e(input.ticket.title)}</a> is ready to merge.</p>`,
+    `<h4>Pull request</h4><p><a href="${e(input.pr.url)}">#${input.pr.number} ${e(input.pr.title)}</a></p>`,
+    input.sandboxCarryover
+      ? '<p><strong>Note:</strong> this ticket was worked in sandbox mode and its pull request was redone live, so the measured hours include the time it waited in sandbox mode. Reply «APPROVE hours=&lt;n&gt;» to log the hours the work really took.</p>'
+      : '',
+    input.textUnsettled ? '<p><strong>Note:</strong> a repository workflow kept rewriting the pull request title or body; the agent sets them again right before the merge.</p>' : '',
+    `<h4>Hours to log</h4><p><strong>${input.hours.hours} h</strong> (measured: ${measured} h from the Start Date ${e(input.hours.start)} to this email ${e(input.hours.end)}, your waits at the gates included, rounded to the nearest quarter hour). Approving writes them as Completed Work, sets Remaining Work to 0, writes the Finish Date and sets the ticket Resolved.</p>`,
+    input.tracking
+      ? `<h4>Tracking issue</h4><p>After the merge this block is appended to the end of ${e(input.tracking.issue)} (the merge commit fills in the sha):</p><pre>${e(input.tracking.preview)}</pre>`
+      : '',
+    ...workSummarySections(input),
+    `<p>Changes requested so far: ${input.ownerChanges.used} of ${input.ownerChanges.max}.</p>`,
+    '<hr>',
+    `<p>Reply with ${approve} on the first line to squash-merge the pull request${input.tracking ? ', update the tracking issue' : ''} and resolve the ticket with these hours, ${withHours} to log other hours, or ${changes} to send it back for changes.</p>`,
   ]
     .filter(Boolean)
     .join('\n');
-  return { subject: `${input.subjectPrefix} #${input.ticket.id} Smoke passed — ${input.ticket.title}`, body };
+  return { subject: gate2Subject(input.subjectPrefix, input.ticket.id, input.ticket.title, input.nonce), body };
 }

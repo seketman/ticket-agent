@@ -110,14 +110,14 @@ const MIGRATIONS: string[] = [
     updated_at TEXT NOT NULL
   );
   `,
-  // Per-ticket metrics, recorded at completion (SMOKE_PASSED until M4); feed estimate calibration and `status`.
+  // Per-ticket metrics, recorded at completion (the merge since M4; SMOKE_PASSED under M3); feed estimate calibration and `status`.
   `
   CREATE TABLE ticket_metrics (
     ticket_id       TEXT PRIMARY KEY REFERENCES tickets (id),
     title           TEXT NOT NULL,                     -- the title at completion: control characters removed, at most 120 chars
     estimate_hours  REAL,                              -- the approved estimate
     started_at      TEXT,                              -- start of the first analyze run
-    completed_at    TEXT NOT NULL,                     -- when the ticket was completed (SMOKE_PASSED until M4)
+    completed_at    TEXT NOT NULL,                     -- when the ticket was completed (the merge; SMOKE_PASSED under M3)
     elapsed_ms      INTEGER,                           -- started_at -> completed_at, owner gate waits included
     analyze_ms      INTEGER,                           -- sum of analyze runs
     gate_wait_ms    INTEGER,                           -- owner gate waits (gate opened -> owner reply), overlaps counted once
@@ -132,6 +132,38 @@ const MIGRATIONS: string[] = [
     recorded_at     TEXT NOT NULL
   );
   CREATE INDEX ticket_metrics_completed ON ticket_metrics (completed_at);
+  `,
+  // M4: the sandbox code host. Pushes, PRs, merges and issue edits are recorded here instead of being sent,
+  // and the PR and issue state they would have produced is kept so the workflow's reads see it.
+  `
+  CREATE TABLE sandbox_code_host_writes (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation    TEXT NOT NULL,                     -- pushBranch | openPullRequest | editPullRequest | mergePullRequest | closePullRequest | editIssueBody
+    target       TEXT NOT NULL,                     -- e.g. "branch reqs/7_x", "pr #1", "issue org/repo#5"
+    payload      TEXT NOT NULL,                     -- JSON: what would have been sent (bodies included)
+    recorded_at  TEXT NOT NULL
+  );
+  CREATE TABLE sandbox_pull_requests (
+    number       INTEGER PRIMARY KEY AUTOINCREMENT,
+    head_branch  TEXT NOT NULL,
+    base_branch  TEXT NOT NULL,
+    head_sha     TEXT NOT NULL,
+    title        TEXT NOT NULL,
+    body         TEXT NOT NULL,
+    state        TEXT NOT NULL CHECK (state IN ('open', 'merged', 'closed')),
+    merge_sha    TEXT
+  );
+  CREATE TABLE sandbox_branches (
+    branch       TEXT PRIMARY KEY,                  -- the last sha pushed to it
+    sha          TEXT NOT NULL
+  );
+  CREATE TABLE sandbox_issues (
+    repo         TEXT NOT NULL,
+    number       INTEGER NOT NULL,
+    body         TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    PRIMARY KEY (repo, number)
+  );
   `,
 ];
 

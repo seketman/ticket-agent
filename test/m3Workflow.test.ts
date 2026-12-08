@@ -1,273 +1,17 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { AgentClone } from '../src/adapters/git/agentClone.js';
-import { TicketWorktrees } from '../src/adapters/git/worktrees.js';
-import { LocalMailbox, localMailboxPaths, writeLocalReply } from '../src/adapters/local/mailbox.js';
-import { SandboxWorkItemWriter } from '../src/adapters/sandbox/workItemWriter.js';
-import { parseConfig } from '../src/config/load.js';
-import type { Analysis } from '../src/core/analyze.js';
-import type { ClaudeRunRequest, ClaudeRunResult } from '../src/core/claude.js';
-import { type AppRunner, type AppSession, AppStartError, type AppStartOptions, type AppStopReport, type WorkItemDetail } from '../src/core/ports.js';
-import { runProcess } from '../src/core/process.js';
+import { AppStartError } from '../src/core/ports.js';
+import type { ClaudeRunResult } from '../src/core/claude.js';
 import { SMOKE_LIST_MAX, type SmokeResult } from '../src/core/smoke.js';
-import { Worker } from '../src/core/worker.js';
-import { TicketWorkflow } from '../src/core/workflow.js';
-import { openDatabase } from '../src/storage/db.js';
-import { Inbox } from '../src/storage/inbox.js';
-import { MetricsStore } from '../src/storage/metricsStore.js';
-import { TicketStore } from '../src/storage/ticketStore.js';
-import { silentLogger, validRawConfig, workItem } from './helpers/fixtures.js';
+import { workItem } from './helpers/fixtures.js';
+import { cleanupDirs, dirs, failed, FakeApp, git, harness, modelCommits, ok, passed, PNG } from './helpers/workflowHarness.js';
 
-const dirs: string[] = [];
-afterEach(() => {
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-});
-
-const MONDAY_10 = new Date('2026-01-05T10:00:00Z');
-const OWNER = 'owner@example.com';
-const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
-
-const git = (cwd: string, ...args: string[]) =>
-  execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'init.defaultBranch=main', ...args], { cwd, encoding: 'utf8' }).trim();
-
-const analysis: Analysis = { summary: 'Add a filter', estimateHours: 2, approach: 'Change the grid', questions: [], risks: [], sources: ['a.txt'] };
-
-function ok(structured: unknown): ClaudeRunResult {
-  return { exitCode: 0, isError: false, sessionId: 's', turns: 3, costUsd: 0.1, resultText: '', structured, stderrTail: '', subtype: 'success', timedOut: false };
-}
-
-function modelCommits(cwd: string, file: string) {
-  writeFileSync(path.join(cwd, file), `${file}\n`);
-  git(cwd, 'add', file);
-  git(cwd, 'commit', '-qm', `Add ${file}`);
-}
-
-const passed = (screenshots: SmokeResult['screenshots'] = []): SmokeResult => ({
-  passed: true,
-  stopped: null,
-  criteria: [
-    { id: 'T1', text: 'Filter by date', status: 'pass', evidence: 'Filtered to 3 rows' },
-    { id: 'P1', text: 'Sends a weekly email', status: 'not-verified', evidence: 'Email cannot be checked in the browser' },
-  ],
-  issues: [{ summary: 'Label is misaligned', blocking: false, criterionId: null }],
-  screenshots,
-});
-const failed = (evidence = 'Still shows 10 rows'): SmokeResult => ({
-  passed: false,
-  stopped: null,
-  criteria: [{ id: 'T1', text: 'Filter by date', status: 'fail', evidence }],
-  issues: [{ summary: 'Save button throws', blocking: true, criterionId: 'T1' }],
-  screenshots: [],
-});
-
-/** A scripted AppRunner: records starts and stops, can refuse, fail, crash or not stop. */
-class FakeApp implements AppRunner {
-  starts: string[] = [];
-  stops = 0;
-  busy: number[] = [];
-  startError: AppStartError | null = null;
-  exitedDuring: Array<{ name: string; code: number | null }> = [];
-  stopReport: AppStopReport = { ok: true, stillRunning: [], busyPorts: [] };
-  /** What the app (model-written code) does in the worktree while it runs. */
-  sideEffect?: (worktree: string) => void;
-  /** Runs inside stop(), before it reports (e.g. a shutdown arriving during the stop). */
-  onStop?: () => void;
-  ports() {
-    return [3000];
-  }
-  async busyPorts() {
-    return this.busy;
-  }
-  async start(worktree: string, options: AppStartOptions): Promise<AppSession> {
-    this.starts.push(worktree);
-    if (this.busy.length) throw new AppStartError(`Port(s) ${this.busy.join(', ')} already in use.`, 'app-port-busy');
-    options.onSpawn?.({ name: 'api', pid: 4242 });
-    this.sideEffect?.(worktree);
-    if (this.startError) throw this.startError;
-    return {
-      processes: [{ name: 'api', pid: 4242 }],
-      exited: () => this.exitedDuring,
-      output: () => [{ name: 'api', kind: 'start', tail: 'api log tail' }],
-      stop: async () => {
-        this.stops++;
-        this.onStop?.();
-        return this.stopReport;
-      },
-    };
-  }
-}
-
-interface Options {
-  smokes?: Array<SmokeResult | ((req: ClaudeRunRequest) => ClaudeRunResult)>;
-  maxFixCycles?: number;
-  detail?: Partial<WorkItemDetail>;
-  screenshotDirs?: string[];
-  noSmokeDeps?: boolean;
-  /** Findings of each review in turn (default: none). */
-  reviews?: Array<Array<{ severity: string; file: string; line: number | null; summary: string }>>;
-  /** The fix run returns without committing anything. */
-  fixLeavesNoCommit?: boolean;
-  /** Files the implement run commits (default: feature.txt). */
-  implementFiles?: string[];
-  /** Finish Date writes that fail before one succeeds. */
-  failFinishDate?: number;
-  /** A moving clock: each reading advances it by this many ms (default: fixed at MONDAY_10). */
-  clockStepMs?: number;
-}
-
-async function harness(opts: Options = {}) {
-  const root = mkdtempSync(path.join(tmpdir(), 'ta-m3-'));
-  dirs.push(root);
-  const upstream = path.join(root, 'upstream');
-  mkdirSync(upstream);
-  git(upstream, 'init', '-q');
-  writeFileSync(path.join(upstream, 'a.txt'), 'base\n');
-  git(upstream, 'add', '.');
-  git(upstream, 'commit', '-qm', 'base');
-  git(upstream, 'branch', 'develop');
-
-  const raw = validRawConfig();
-  raw.mailbox = { adapter: 'local', subjectPrefix: '[Ticket Agent]' };
-  raw.workflow.maxReviewRounds = 3;
-  raw.workflow.maxFixCycles = opts.maxFixCycles ?? 2;
-  raw.app.smoke.screenshotDirs = opts.screenshotDirs ?? [];
-  const config = parseConfig(raw);
-  const db = openDatabase(':memory:');
-  let tick = 0;
-  const clock = () => (opts.clockStepMs ? new Date(MONDAY_10.getTime() + opts.clockStepMs * tick++) : MONDAY_10);
-  const inbox = new Inbox(db, clock, 3);
-  const faults = { crashOn: {} as Record<string, number[]> };
-  const enqueued: Record<string, number> = {};
-  const inboxPort = Object.assign(Object.create(inbox) as Inbox, {
-    recordPhase: (id: string, payload: unknown) => {
-      const phase = (payload as { phase: string }).phase;
-      enqueued[phase] = (enqueued[phase] ?? 0) + 1;
-      if (faults.crashOn[phase]?.includes(enqueued[phase]!)) throw new Error('crash in transition');
-      return inbox.recordPhase(id, payload);
-    },
-  });
-  const store = new TicketStore(db, clock);
-  const logger = silentLogger();
-  const sandboxWriter = new SandboxWorkItemWriter(db, logger, clock);
-  let failFinishDate = opts.failFinishDate ?? 0;
-  /** Every Finish Date the workflow tried to write, failed or not. */
-  const finishDateAttempts: string[] = [];
-  const writer = Object.assign(Object.create(sandboxWriter) as SandboxWorkItemWriter, {
-    writeFinishDate: async (id: number, finishDate: string) => {
-      finishDateAttempts.push(finishDate);
-      if (failFinishDate > 0) {
-        failFinishDate--;
-        throw new Error('tracker refused the write');
-      }
-      await sandboxWriter.writeFinishDate(id, finishDate);
-    },
-  });
-  const mailPaths = localMailboxPaths(path.join(root, 'data'));
-  const mailbox = new LocalMailbox(mailPaths, OWNER, logger, clock);
-  const notes: Array<{ kind: string; subject: string; body: string }> = [];
-  const notifier = { notify: async (kind: string, subject: string, body: string) => void notes.push({ kind, subject, body }) };
-  const reader = {
-    getWorkItem: async (id: number): Promise<WorkItemDetail> => ({ ...workItem(id), description: 'desc', attachments: [], fields: {}, ...opts.detail }),
-  };
-  const workspace = path.join(root, 'workspace', 'h');
-  const cloneDir = path.join(workspace, 'clone');
-  const clone = new AgentClone(runProcess, { dir: cloneDir, workspaceRoot: workspace, url: upstream, remote: 'upstream', baseBranch: 'develop', onCreated: () => store.clearTrustedClone() }, logger);
-  const worktrees = new TicketWorktrees(runProcess, { cloneDir, worktreesDir: path.join(workspace, 'worktrees'), workspaceRoot: workspace, remote: 'upstream' }, logger);
-
-  const runs: ClaudeRunRequest[] = [];
-  const count = { implement: 0, fix: 0, review: 0, smoke: 0 };
-  const smokes = [...(opts.smokes ?? [])];
-  const reviews = [...(opts.reviews ?? [])];
-  const guard = { works: true };
-  const runModel = async (req: ClaudeRunRequest): Promise<ClaudeRunResult> => {
-    runs.push(req);
-    if (req.prompt.startsWith('You are analyzing')) return ok(analysis);
-    if (req.prompt.startsWith('You are implementing')) {
-      count.implement++;
-      for (const file of opts.implementFiles ?? ['feature.txt']) modelCommits(req.cwd, file);
-      return ok({ summary: 'Implemented', unresolved: [] });
-    }
-    if (req.prompt.startsWith('You are fixing')) {
-      const n = ++count.fix;
-      if (opts.fixLeavesNoCommit) return ok({ summary: 'Nothing changed', unresolved: ['not a code problem'] });
-      modelCommits(req.cwd, `fix-${n}.txt`);
-      return ok({ summary: 'Fixed', unresolved: [] });
-    }
-    if (req.prompt.startsWith('You are reviewing')) {
-      count.review++;
-      return ok({ findings: reviews.shift() ?? [] });
-    }
-    if (req.prompt.startsWith('You are smoke testing')) {
-      count.smoke++;
-      const next = smokes.shift() ?? passed();
-      return typeof next === 'function' ? next(req) : ok(next);
-    }
-    throw new Error(`unexpected prompt: ${req.prompt.slice(0, 40)}`);
-  };
-  const app = new FakeApp();
-  const artifactsRoot = path.join(root, 'data', 'artifacts');
-  let n = 0;
-  const shutdown = new AbortController();
-  const smokeDeps = { app, env: { PATH: '/usr/bin' }, artifactsRoot, signal: shutdown.signal };
-  const work = {
-    worktrees,
-    runTests: async () => [{ command: 'npm test', exitCode: 0, passed: true, timedOut: false, durationMs: 1200, output: 'all passed' }],
-    checkGuard: async () => {
-      if (!guard.works) throw new Error('the guard hook allowed a denied call');
-    },
-    ...(opts.noSmokeDeps ? {} : { smoke: smokeDeps }),
-  } as NonNullable<ConstructorParameters<typeof TicketWorkflow>[0]['work']>;
-  const workflow = new TicketWorkflow({
-    config,
-    db,
-    store,
-    inbox: inboxPort,
-    reader,
-    writer,
-    mailbox,
-    notifier: notifier as never,
-    runModel,
-    prepareRepo: async () => ({ cwd: cloneDir, base: 'upstream/develop', commit: await clone.syncToBase() }),
-    work,
-    logger,
-    now: clock,
-    nonce: () => `n${++n}`,
-  });
-  const worker = new Worker({
-    inbox,
-    workflow,
-    logger,
-    notifier,
-    timezone: 'UTC',
-    runWindow: { ...config.schedule.runWindow, holidays: [] },
-    noNewPhaseAfter: config.schedule.noNewPhaseAfter,
-    retryDelaysMs: [0],
-    repoPauseDelaysMs: [60_000],
-    now: clock,
-  });
-  const reply = (id: number, text: string, gate?: 'estimate' | 'block') => {
-    const g = store.openGateForTicket(String(id), gate)!;
-    writeLocalReply(mailPaths, { gateMessageId: g.gateMessageId!, conversationId: g.conversationId!, subject: g.subject! }, OWNER, text, clock());
-  };
-  const drain = async (ticks = 8) => {
-    for (let i = 0; i < ticks; i++) await worker.tick();
-  };
-  const approve = async (id: number) => {
-    inbox.recordNewAssignment(workItem(id));
-    await worker.tick();
-    reply(id, 'APPROVE', 'estimate');
-    await drain();
-  };
-  const phases = () => (db.prepare('SELECT phase FROM runs ORDER BY id').all() as Array<{ phase: string }>).map((r) => r.phase);
-  const events = () => logger.lines.map((l) => l.event);
-  return { finishDateAttempts, writer: sandboxWriter, guard, shutdown, work, smokeDeps, root, cloneDir, workspace, config, db, inbox, store, worker, workflow, logger, notes, runs, count, faults, app, artifactsRoot, reply, drain, approve, phases, events };
-}
+afterEach(cleanupDirs);
 
 describe('M3 workflow: smoke test after a clean review (real git, scripted model and app)', () => {
-  it('passes: app started from the worktree and stopped, a browser run, SMOKE_PASSED with a notice, screenshots and artifacts', async () => {
+  it('passes: app started from the worktree and stopped, a browser run, then the PR and Gate 2 carrying the smoke summary, screenshots and artifacts', async () => {
     const shotsDir = mkdtempSync(path.join(tmpdir(), 'ta-shots-'));
     dirs.push(shotsDir);
     writeFileSync(path.join(shotsDir, 'old.png'), PNG);
@@ -279,6 +23,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     const outside = path.join(elsewhere, 'outside.png');
     writeFileSync(outside, PNG);
     const h = await harness({
+      codeHost: true,
       screenshotDirs: [shotsDir],
       detail: { acceptanceCriteria: 'Filter by date', parent: { ...workItem(70), type: 'User Story', acceptanceCriteria: 'Sends a weekly email' } },
       smokes: [
@@ -291,7 +36,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     });
     await h.approve(7);
     const t = h.store.get('7')!;
-    expect(t.state).toBe('SMOKE_PASSED');
+    expect(t.state).toBe('AWAITING_MERGE');
     expect(h.phases()).toEqual(['analyze', 'implement', 'review', 'smoke']);
     const dir = path.join(h.workspace, 'worktrees', '7');
     expect(h.app.starts).toEqual([dir]);
@@ -303,10 +48,10 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     expect(req.disallowedTools).toEqual(expect.arrayContaining(['Bash', 'Write', 'mcp__claude-in-chrome__javascript_tool']));
     expect(req.prompt).toContain('Filter by date');
     expect(req.prompt).toContain('Sends a weekly email');
-    // No "Review clean" notice any more; one "Smoke passed" notice with the criteria and the hand checks.
-    expect(h.notes.map((x) => x.kind)).toEqual(['smoke-passed']);
-    const notice = h.notes[0]!;
-    expect(notice.subject).toBe('[Ticket Agent] #7 Smoke passed — Item 7');
+    // M4: no separate "Smoke passed" notice; Gate 2 carries the criteria and the hand checks.
+    expect(h.notes).toEqual([]);
+    const notice = h.outbox().find((m) => m.subject.includes('Ready to merge'))!;
+    expect(notice.subject).toMatch(/^\[Ticket Agent\] #7 Ready to merge — Item 7 \[tok:/);
     expect(notice.body).toContain('Filtered to 3 rows');
     expect(notice.body).toContain('Check by hand');
     expect(notice.body).toContain('Email cannot be checked in the browser');
@@ -330,18 +75,18 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     expect(h.inbox.pendingCount()).toBe(0);
   });
 
-  it('flags derived criteria in the notice when neither the ticket nor its parent has any', async () => {
-    const h = await harness({ smokes: [passed()] });
+  it('flags derived criteria in Gate 2 when neither the ticket nor its parent has any', async () => {
+    const h = await harness({ codeHost: true, smokes: [passed()] });
     await h.approve(8);
     expect(h.store.get('8')!.work.smoke!.derived).toBe(true);
-    expect(h.notes[0]!.body).toContain('No acceptance criteria were found');
+    expect(h.outbox().find((m) => m.subject.includes('Ready to merge'))!.body).toContain('No acceptance criteria were found');
   });
 
   it('fails → FIXING with the failed criteria → review → smoke again at the new HEAD → passed', async () => {
     const h = await harness({ smokes: [failed(), passed()] });
     await h.approve(9);
     const t = h.store.get('9')!;
-    expect(t.state).toBe('SMOKE_PASSED');
+    expect(t.state).toBe('OPENING_PR');
     expect(t.fixCycles).toBe(1);
     expect(h.phases()).toEqual(['analyze', 'implement', 'review', 'smoke', 'fix', 'review', 'smoke']);
     const fix = h.runs.find((r) => r.prompt.startsWith('You are fixing'))!;
@@ -368,7 +113,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     expect(h.count.smoke).toBe(3);
     expect(h.count.fix).toBe(2);
     expect(h.events()).toContain('smoke.reused');
-    expect(t.state).toBe('SMOKE_PASSED');
+    expect(t.state).toBe('OPENING_PR');
     expect(t.fixCycles).toBe(1);
   });
 
@@ -391,7 +136,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     h.reply(11, 'RETRY', 'block');
     await h.drain();
     expect(h.count.smoke).toBe(2);
-    expect(h.store.get('11')!.state).toBe('SMOKE_PASSED');
+    expect(h.store.get('11')!.state).toBe('OPENING_PR');
   });
 
   it('browser unavailable blocks with smoke-browser; nothing verified blocks with smoke-unverified', async () => {
@@ -418,7 +163,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     h.app.busy = [];
     h.reply(14, 'RETRY', 'block');
     await h.drain();
-    expect(h.store.get('14')!.state).toBe('SMOKE_PASSED');
+    expect(h.store.get('14')!.state).toBe('OPENING_PR');
   });
 
   it('an app start failure is retried, then blocks with app-start (not a fix cycle)', async () => {
@@ -449,7 +194,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     const t = h.store.get('16')!;
     expect(h.phases()).toEqual(['analyze', 'implement', 'review', 'smoke', 'fix', 'review', 'smoke']);
     expect(h.runs.find((r) => r.prompt.startsWith('You are fixing'))!.prompt).toContain('exited (code 134) during the smoke test');
-    expect(t).toMatchObject({ state: 'SMOKE_PASSED', fixCycles: 1 });
+    expect(t).toMatchObject({ state: 'OPENING_PR', fixCycles: 1 });
     expect(h.events()).toEqual(expect.arrayContaining(['app.exited', 'smoke.verdict-mismatch']));
   });
 
@@ -502,7 +247,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     const h = await harness({ smokes: [failed(), passed()] });
     h.faults.crashOn.fix = [1];
     await h.approve(20);
-    expect(h.store.get('20')!.state).toBe('SMOKE_PASSED');
+    expect(h.store.get('20')!.state).toBe('OPENING_PR');
     expect(h.count.smoke).toBe(2);
     expect(h.events()).toContain('smoke.reused');
     expect(h.store.get('20')!.fixCycles).toBe(1);
@@ -531,22 +276,22 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     expect(h.app.starts).toEqual([]);
   });
 
-  it('a crash between the "Smoke passed" notice and SMOKE_PASSED replays from the stored verdict: the notice twice, one run', async () => {
+  it('a crash in the transition to OPENING_PR replays from the stored verdict: one run, nothing sent', async () => {
     const h = await harness({ smokes: [passed()] });
     const setState = h.store.setState.bind(h.store);
     let crashed = false;
     h.store.setState = ((id: string, to: string, from?: string) => {
-      if (to === 'SMOKE_PASSED' && !crashed) {
+      if (to === 'OPENING_PR' && !crashed) {
         crashed = true;
-        throw new Error('crash after the notice');
+        throw new Error('crash before OPENING_PR');
       }
       return setState(id, to as never, from as never);
     }) as typeof h.store.setState;
     await h.approve(33);
-    expect(h.store.get('33')!.state).toBe('SMOKE_PASSED');
+    expect(h.store.get('33')!.state).toBe('OPENING_PR');
     expect(h.count.smoke).toBe(1);
     expect(h.app.starts).toHaveLength(1);
-    expect(h.notes.map((x) => x.kind)).toEqual(['smoke-passed', 'smoke-passed']);
+    expect(h.notes).toEqual([]);
     expect(h.events()).toContain('smoke.reused');
   });
 
@@ -563,7 +308,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     }) as typeof h.store.setState;
     await h.approve(34);
     const t = h.store.get('34')!;
-    expect(t.state).toBe('SMOKE_PASSED');
+    expect(t.state).toBe('OPENING_PR');
     // One run for the failure (reused by the replay), one after the fix.
     expect(h.count.smoke).toBe(2);
     expect(h.count.fix).toBe(1);
@@ -579,7 +324,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     expect(fixes[0]!.prompt).toMatch(/^You are fixing a failed smoke test \(fix cycle 1\)/);
     expect(fixes[1]!.prompt).toMatch(/^You are fixing review round/);
     expect(fixes[1]!.prompt).toContain('Null check missing');
-    expect(h.store.get('35')!.state).toBe('SMOKE_PASSED');
+    expect(h.store.get('35')!.state).toBe('OPENING_PR');
   });
 
   describe('a smoke run that fails after the app started: the app is stopped once per run, its pids forgotten, no verdict stored', () => {
@@ -611,7 +356,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
         expect(h.app.starts).toHaveLength(2);
         // At the second run: nothing stored from the first, and only this run's pid recorded.
         expect(seen).toEqual({ smoke: undefined, app: [{ name: 'api', pid: 4242 }] });
-        expect(h.store.get('40')!).toMatchObject({ state: 'SMOKE_PASSED' });
+        expect(h.store.get('40')!).toMatchObject({ state: 'OPENING_PR' });
         expect(h.store.get('40')!.work).toMatchObject({ smokeRuns: 2, smoke: { n: 2 } });
         expect(h.store.get('40')!.work.app).toBeUndefined();
       });
@@ -668,16 +413,16 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
       h.app.startError = null;
       h.reply(id, 'RETRY', 'block');
       await h.drain();
-      expect(h.store.get(String(id))!.state).toBe('SMOKE_PASSED');
+      expect(h.store.get(String(id))!.state).toBe('OPENING_PR');
       expect(h.store.get(String(id))!.work.app).toBeUndefined();
     }
   });
 
-  it('model text reaching the owner is bounded and redacted: the notice, and the smoke-limit block reason', async () => {
+  it('model text reaching the owner is bounded and redacted: Gate 2, and the smoke-limit block reason', async () => {
     const huge = `${'Long evidence '.repeat(200)} see https://admin:hunter2@localhost:5001/x`;
-    const h1 = await harness({ smokes: [{ ...passed(), criteria: [{ id: 'T1', text: 'Filter', status: 'pass', evidence: huge }] }] });
+    const h1 = await harness({ codeHost: true, smokes: [{ ...passed(), criteria: [{ id: 'T1', text: 'Filter', status: 'pass', evidence: huge }] }] });
     await h1.approve(50);
-    const body = h1.notes[0]!.body;
+    const body = h1.outbox().find((m) => m.subject.includes('Ready to merge'))!.body;
     expect(body).not.toContain('hunter2');
     expect(body.split('Long evidence').length - 1).toBeLessThan(50);
     expect(h1.store.get('50')!.work.smoke!.criteria[0]!.evidence.length).toBeLessThanOrEqual(501);
@@ -698,7 +443,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     const h = await harness({ smokes: [late, passed()] });
     await h.approve(52);
     expect(h.phases()).toEqual(['analyze', 'implement', 'review', 'smoke', 'fix', 'review', 'smoke']);
-    expect(h.store.get('52')!).toMatchObject({ state: 'SMOKE_PASSED', fixCycles: 1 });
+    expect(h.store.get('52')!).toMatchObject({ state: 'OPENING_PR', fixCycles: 1 });
     // The failure past the cap reaches the fix (failed criteria are kept first when capping).
     const fix = h.runs.find((r) => r.prompt.startsWith('You are fixing'))!;
     expect(fix.prompt).toContain('T99');
@@ -737,7 +482,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     expect(fixes[1]!.prompt).toContain('two');
     // By every smoke run, the review in between has cleared it.
     expect(cycleAtSmoke).toEqual([undefined, undefined, undefined]);
-    expect(h.store.get('54')!).toMatchObject({ state: 'SMOKE_PASSED', fixCycles: 2 });
+    expect(h.store.get('54')!).toMatchObject({ state: 'OPENING_PR', fixCycles: 2 });
     expect(h.store.get('54')!.work.smokeFixCycle).toBeUndefined();
   });
 
@@ -754,7 +499,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     expect(resynced).toBeGreaterThan(-1);
     expect(resynced).toBeLessThan(ev.lastIndexOf('smoke.started'));
     expect(h.store.get('55')!.work.resync).toBeUndefined();
-    expect(h.store.get('55')!.state).toBe('SMOKE_PASSED');
+    expect(h.store.get('55')!.state).toBe('OPENING_PR');
   });
 
   it('a shutdown during the stop, then a changed clone, is the aborted path too: the workflow blocks isolation itself (before the worker sees the error)', async () => {
@@ -794,82 +539,6 @@ describe('M3 workflow: a moved HEAD is reviewed again before the smoke', () => {
     await h.drain();
     expect(h.events()).toContain('smoke.not-reviewed');
     expect(h.phases()).toEqual(['analyze', 'implement', 'review', 'review', 'smoke']);
-    expect(h.store.get('23')!.state).toBe('SMOKE_PASSED');
-  });
-});
-
-describe('M3 workflow: completion at SMOKE_PASSED (Finish Date and ticket metrics)', () => {
-  it('writes the Finish Date (the completion time) after the approval writes, and records the metrics with LOC split into prod and test', async () => {
-    const h = await harness({ smokes: [passed()], implementFiles: ['feature.txt', 'feature.test.txt', 'package-lock.json'] });
-    await h.approve(31);
-    expect(h.store.get('31')!.state).toBe('SMOKE_PASSED');
-    expect(h.writer.list('31').map((w) => [w.operation, w.payload])).toEqual([
-      ['setState', { state: 'Active' }],
-      ['writeEstimate', { hours: 2, startDate: MONDAY_10.toISOString() }],
-      ['writeFinishDate', { finishDate: MONDAY_10.toISOString() }],
-    ]);
-    expect(h.store.get('31')!.work.completedAt).toBe(MONDAY_10.toISOString());
-    const m = new MetricsStore(h.db).get('31')!;
-    expect(m).toMatchObject({ ticketId: '31', title: 'Item 31', estimateHours: 2, completedAt: MONDAY_10.toISOString(), startedAt: MONDAY_10.toISOString() });
-    // The lock file is left out of both the lines and the files.
-    expect(m.loc).toEqual({ prodAdded: 1, prodDeleted: 0, testAdded: 1, testDeleted: 0, filesChanged: 2 });
-    expect(h.events()).toContain('metrics.recorded');
-  });
-
-  it('with a moving clock, the durations come from the recorded runs and gates: every phase non-zero, and consistent with each other', async () => {
-    const h = await harness({ smokes: [passed()], clockStepMs: 1000 });
-    await h.approve(35);
-    expect(h.store.get('35')!.state).toBe('SMOKE_PASSED');
-    const m = new MetricsStore(h.db).get('35')!;
-    const runs = h.db.prepare("SELECT phase, started_at, finished_at FROM runs WHERE ticket_id = '35'").all() as Array<{ phase: string; started_at: string; finished_at: string }>;
-    const ms = (phase: string) => runs.filter((r) => r.phase === phase).reduce((s, r) => s + Date.parse(r.finished_at) - Date.parse(r.started_at), 0);
-    expect(m.analyzeMs).toBe(ms('analyze'));
-    expect(m.smokeMs).toBe(ms('smoke'));
-    expect(m.implementLoopMs).toBe(ms('implement') + ms('review'));
-    const gate = h.db.prepare("SELECT sent_at, consumed_at FROM approvals WHERE ticket_id = '35' AND gate = 'estimate'").get() as { sent_at: string; consumed_at: string };
-    expect(m.gateWaitMs).toBe(Date.parse(gate.consumed_at) - Date.parse(gate.sent_at));
-    for (const v of [m.elapsedMs, m.analyzeMs, m.gateWaitMs, m.implementLoopMs, m.implementWindowMs, m.smokeMs]) expect(v).toBeGreaterThan(0);
-    expect(m.elapsedMs).toBe(Date.parse(m.completedAt) - Date.parse(m.startedAt!));
-    expect(m.implementWindowMs!).toBeGreaterThanOrEqual(m.implementLoopMs!);
-    expect(m.elapsedMs!).toBeGreaterThan(m.analyzeMs! + m.gateWaitMs! + m.implementWindowMs! + m.smokeMs! - 1);
-  });
-
-  it('a diff that cannot be read leaves the line counts null and the ticket still passes', async () => {
-    const h = await harness({ smokes: [passed()] });
-    h.work.worktrees.numstat = async () => {
-      throw new Error('git diff failed');
-    };
-    await h.approve(32);
-    expect(h.store.get('32')!.state).toBe('SMOKE_PASSED');
-    expect(new MetricsStore(h.db).get('32')).toMatchObject({ loc: null, estimateHours: 2 });
-    expect(h.logger.lines.find((l) => l.event === 'metrics.loc-failed')!.level).toBe('warn');
-    expect(h.notes.map((x) => x.kind)).toEqual(['smoke-passed']);
-  });
-
-  it('a metrics store that cannot be written is logged as a warning and never breaks the workflow', async () => {
-    const h = await harness({ smokes: [passed()] });
-    h.db.exec('DROP TABLE ticket_metrics');
-    await h.approve(33);
-    expect(h.store.get('33')!.state).toBe('SMOKE_PASSED');
-    expect(h.logger.lines.find((l) => l.event === 'metrics.failed')!.level).toBe('warn');
-    expect(h.events()).not.toContain('event.failed');
-    expect(h.writer.list('33').map((w) => w.operation)).toContain('writeFinishDate');
-  });
-
-  it('a failed Finish Date write fails the event; the replay, later on the clock, reuses the stored verdict and writes the same date', async () => {
-    const h = await harness({ smokes: [passed()], failFinishDate: 1, clockStepMs: 1000 });
-    await h.approve(34);
-    expect(h.store.get('34')!.state).toBe('SMOKE_PASSED');
-    expect(h.count.smoke).toBe(1);
-    expect(h.events()).toEqual(expect.arrayContaining(['event.failed', 'smoke.reused']));
-    const completedAt = h.store.get('34')!.work.completedAt!;
-    // Two attempts, the second one seconds later on the moving clock, with the same date.
-    expect(h.finishDateAttempts).toEqual([completedAt, completedAt]);
-    const failedAt = h.logger.lines.findIndex((l) => l.event === 'event.failed');
-    expect(failedAt).toBeGreaterThan(-1);
-    expect(h.writer.list('34').filter((w) => w.operation === 'writeFinishDate').map((w) => w.payload)).toEqual([{ finishDate: completedAt }]);
-    expect(Date.parse(h.writer.list('34').find((w) => w.operation === 'writeFinishDate')!.recordedAt)).toBeGreaterThan(Date.parse(completedAt));
-    expect(new MetricsStore(h.db).get('34')!.completedAt).toBe(completedAt);
-    expect(h.notes.map((x) => x.kind)).toEqual(['smoke-passed']);
+    expect(h.store.get('23')!.state).toBe('OPENING_PR');
   });
 });

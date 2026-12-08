@@ -3,6 +3,20 @@ import { BRANCH_PATTERN } from '../adapters/git/worktrees.js';
 import { SEVERITIES } from '../core/workPhases.js';
 import { DEFAULT_LOC_EXCLUDE_PATTERNS, DEFAULT_TEST_PATH_PATTERNS } from '../core/metrics.js';
 import { dirPatternProblem } from '../core/pathUtil.js';
+import {
+  DEFAULT_MERGE_BODY_TEMPLATE,
+  DEFAULT_MERGE_SUBJECT_TEMPLATE,
+  DEFAULT_PR_BODY_TEMPLATE,
+  DEFAULT_PR_TITLE_TEMPLATE,
+  DEFAULT_TRACKING_TEMPLATE,
+  MERGE_PLACEHOLDERS,
+  PR_PLACEHOLDERS,
+  SUBJECT_PR_SUFFIX,
+  TRACKING_PLACEHOLDERS,
+  protectedRemoteRefusal,
+  unknownPlaceholders,
+  URL_WITH_CREDENTIALS,
+} from '../core/codeHostText.js';
 
 /**
  * Config schema. Unknown keys fail validation (a typo such as "sandbx" is not
@@ -310,6 +324,59 @@ const locGlob = z
   .min(1)
   .refine((g) => !g.startsWith('!'), { message: 'negated globs ("!...") are not supported; list the paths to match instead' });
 
+/** A code-host text template (M4): only the listed `{placeholders}`, so a typo never ships as literal text. */
+const textTemplate = (allowed: readonly string[]) =>
+  z
+    .string()
+    .min(1)
+    .max(4000)
+    .superRefine((t, ctx) => {
+      const unknown = unknownPlaceholders(t, allowed);
+      if (unknown.length) ctx.addIssue({ code: 'custom', message: `unknown placeholder(s) ${unknown.map((u) => `{${u}}`).join(', ')}; allowed: ${allowed.map((a) => `{${a}}`).join(' ')}` });
+    });
+
+/** A git URL with no credentials in it (they would land in logs and errors). */
+const credentialFreeUrl = z
+  .string()
+  .min(1)
+  .refine((u) => !URL_WITH_CREDENTIALS.test(u), {
+    message: 'must not carry credentials ("user@" or "user:token@"); use the system credential manager',
+  });
+
+/** M4: the pull request the orchestrator opens for a ticket (open item 4). */
+const pullRequest = z
+  .object({
+    /** Title template; a repository workflow that rewrites the title is overridden (see reassert*). */
+    titleTemplate: textTemplate(PR_PLACEHOLDERS).default(DEFAULT_PR_TITLE_TEMPLATE),
+    bodyTemplate: textTemplate(PR_PLACEHOLDERS).default(DEFAULT_PR_BODY_TEMPLATE),
+    /** After a push or a PR open: how long the orchestrator keeps re-asserting the title and body (0: once). */
+    reassertMinutes: z.number().int().min(0).max(30).default(5),
+    /** The title and body count as stable once seen unchanged this long after the last write. */
+    settleSeconds: z.number().int().min(0).max(600).default(90),
+  })
+  .strict();
+
+/** M4: the squash merge at Gate 2's APPROVE (owner decision: squash only). */
+const merge = z
+  .object({
+    method: z.literal('squash').default('squash'),
+    subjectTemplate: textTemplate(MERGE_PLACEHOLDERS)
+      .refine((t) => t.endsWith(SUBJECT_PR_SUFFIX), { message: `must end with "${SUBJECT_PR_SUFFIX}"` })
+      .default(DEFAULT_MERGE_SUBJECT_TEMPLATE),
+    bodyTemplate: textTemplate(MERGE_PLACEHOLDERS).default(DEFAULT_MERGE_BODY_TEMPLATE),
+  })
+  .strict();
+
+/** M4 (optional): an issue on the code host whose body gets one block appended per merged ticket. */
+const trackingIssue = z
+  .object({
+    /** "<owner>/<name>"; defaults to codeHost.repo. */
+    repo: z.string().regex(GITHUB_REPO, 'expected "<owner>/<name>" of a GitHub repository').optional(),
+    number: z.number().int().positive(),
+    template: textTemplate(TRACKING_PLACEHOLDERS).default(DEFAULT_TRACKING_TEMPLATE),
+  })
+  .strict();
+
 const timeRange = z
   .object({ start: hhmm, end: hhmm })
   .refine((r) => r.start < r.end, { message: 'start must be before end (overnight ranges are not supported)' });
@@ -369,12 +436,7 @@ export const configSchema = z
       clone: z
         .object({
           // Credentials never go in the URL: they would land in .git/config, logs and errors.
-          url: z
-            .string()
-            .min(1)
-            .refine((u) => !/^[a-z][a-z0-9+.-]*:\/\/[^/@\s]*@/i.test(u), {
-              message: 'must not carry credentials ("user@" or "user:token@"); use the system credential manager',
-            }),
+          url: credentialFreeUrl,
           reference: z.string().min(1).optional(),
         })
         .strict()
@@ -391,6 +453,13 @@ export const configSchema = z
           protectedBranches: z.array(z.string().min(1)),
           /** Remotes nothing may ever be pushed to, whatever the branch (e.g. a mirror that feeds a pipeline). */
           protectedRemotes: z.array(z.string().min(1)).default([]),
+          /**
+           * M4: the URL ticket branches are pushed to, explicitly, by the orchestrator (never through the
+           * clone's remote, whose push URL is blocked). Defaults to codeHost.clone.url.
+           */
+          pushUrl: credentialFreeUrl.optional(),
+          /** Joins the words of `{slug}`: "-" (default) or "_". */
+          slugSeparator: z.enum(['-', '_']).default('-'),
           /** Ticket branch name: `{id}` (required) and `{slug}` (from the title) filled in. */
           branchPattern: z
             .string()
@@ -401,7 +470,14 @@ export const configSchema = z
         .refine((g) => !g.remote || !g.protectedRemotes.includes(g.remote), {
           message: 'codeHost.git.remote must not be one of codeHost.git.protectedRemotes',
           path: ['remote'],
+        })
+        .refine((g) => !g.pushUrl || protectedRemoteRefusal(g.pushUrl, g.protectedRemotes) === null, {
+          message: 'codeHost.git.pushUrl must not be one of codeHost.git.protectedRemotes',
+          path: ['pushUrl'],
         }),
+      pullRequest: pullRequest.prefault({}),
+      merge: merge.prefault({}),
+      trackingIssue: trackingIssue.optional(),
     }),
     mailbox: z.discriminatedUnion('adapter', [mailboxGraph, mailboxLocal]),
     // prefault: a missing section is parsed as {}, so the field defaults above are the only defaults.
@@ -445,8 +521,9 @@ export const configSchema = z
       maxReviewRounds: z.number().int().min(1),
       /** Failed smoke tests (each followed by fix and review) before the ticket is blocked (step smoke-limit). */
       maxFixCycles: z.number().int().min(1),
-      // Reserved for M4+ (still accepted, not yet read): owner changes, worktree retention.
+      /** M4: CHANGES replies at Gate 2 (each followed by a fix, review and smoke) before the ticket is blocked. */
       maxOwnerChanges: z.number().int().min(0),
+      /** Reserved (still accepted, not yet read): retention of REASSIGNED tickets' worktrees. */
       worktreeRetentionDays: z.number().int().min(0),
       /** Findings at or above this severity make a review not clean. */
       reviewBlockingSeverity: z.enum(SEVERITIES).default('major'),

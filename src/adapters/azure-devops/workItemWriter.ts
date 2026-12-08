@@ -1,5 +1,5 @@
 import type { Config } from '../../config/schema.js';
-import type { TimeRange, WorkItemWriter } from '../../core/ports.js';
+import type { WorkItemWriter } from '../../core/ports.js';
 import { API_VERSION, type AzureDevOpsHttp } from './http.js';
 
 type PatchOp = { op: 'add'; path: string; value: unknown };
@@ -34,9 +34,10 @@ export class AzureDevOpsWorkItemWriter implements WorkItemWriter {
     return this.patch(id, [field(this.cfg.fields.finishDate, finishDate)]);
   }
 
-  logCompletedWork(id: number, hours: number, range: TimeRange): Promise<void> {
+  logCompletedWork(id: number, hours: number): Promise<void> {
     const f = this.cfg.fields;
-    return this.patch(id, [field(f.completedWork, hours), field(f.remainingWork, 0), field(f.finishDate, range.finish)]);
+    // The Finish Date is its own write (writeFinishDate): a ticket completed before M4 already has one.
+    return this.patch(id, [field(f.completedWork, hours), field(f.remainingWork, 0)]);
   }
 
   async addComment(id: number, markdown: string): Promise<void> {

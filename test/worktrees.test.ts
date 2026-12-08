@@ -67,6 +67,11 @@ describe('branch names', () => {
     expect(BRANCH_PATTERN.test('reqs/{id}_{slug}')).toBe(true);
     for (const bad of ['../{id}', '/{id}', '{id}/', 'a//{id}', 'a {id}', 'a~{id}', '{id}.lock']) expect(BRANCH_PATTERN.test(bad)).toBe(false);
   });
+
+  it('the slug separator is configurable (M4: "<prefix>/<task id>_<words_with_underscores>")', () => {
+    expect(branchName('feat/{id}_{slug}', 42, 'Add the date filter', '_')).toBe('feat/42_add_the_date_filter');
+    expect(slugify('a -- b', 40, '_')).toBe('a_b');
+  });
 });
 
 describe('ticket worktrees', () => {
@@ -87,6 +92,39 @@ describe('ticket worktrees', () => {
     expect(diff.stat).toMatch(/b\.txt/);
     expect(diff.diff).toMatch(/\+x/);
     expect(diff.truncated).toBe(false);
+  });
+
+  it('messages: the branch commits oldest first, with subject and body (M4 squash body)', async () => {
+    const s = await setup();
+    const dir = await s.wt.ensure('43', 'reqs/43_x', s.base);
+    commit(dir, 'b.txt');
+    writeFileSync(path.join(dir, 'c.txt'), 'c\n');
+    git(dir, 'add', 'c.txt');
+    git(dir, 'commit', '-qm', 'Second change', '-m', 'Why it changed.\n\nMore lines.');
+    expect(await s.wt.messages(dir, s.base)).toEqual([
+      { subject: 'add b.txt', body: '' },
+      { subject: 'Second change', body: 'Why it changed.\n\nMore lines.' },
+    ]);
+  });
+
+  it('remove: the worktree and its local branch go (M4, at RESOLVED); a second call is a no-op', async () => {
+    const s = await setup();
+    const dir = await s.wt.ensure('44', 'reqs/44_x', s.base);
+    commit(dir, 'b.txt');
+    await s.wt.remove('44', 'reqs/44_x');
+    expect(existsSync(dir)).toBe(false);
+    expect(git(s.cloneDir, 'branch', '--list', 'reqs/44_x')).toBe('');
+    expect(git(s.cloneDir, 'worktree', 'list')).not.toContain('44');
+    await s.wt.remove('44', 'reqs/44_x');
+    expect(s.logger.lines.map((l) => l.event)).toContain('worktree.removed');
+  });
+
+  it('remove never deletes the base, a protected branch, or an unsafe name', async () => {
+    const s = await setup();
+    const wt = new TicketWorktrees(runProcess, { cloneDir: s.cloneDir, worktreesDir: path.join(s.workspace, 'worktrees'), workspaceRoot: s.workspace, remote: 'upstream', protectedBranches: ['main', 'qa'] }, silentLogger());
+    await expect(wt.remove('45', 'main')).rejects.toThrow(/Refusing to delete/);
+    await expect(wt.remove('45', '-D')).rejects.toThrow(/Refusing to delete/);
+    expect(git(s.cloneDir, 'branch', '--list', 'main')).not.toBe('');
   });
 
   it('numstat: one NUL-separated record per changed file against the base, renames as delete + add, binaries as "-"', async () => {

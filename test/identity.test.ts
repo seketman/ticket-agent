@@ -4,6 +4,7 @@ import { IdentityMismatchError, verifyOwnerIdentity } from '../src/core/identity
 import type { Adapters } from '../src/orchestrator.js';
 import { preflight, StartupError } from '../src/orchestrator.js';
 import { GhIdentity } from '../src/adapters/github/ghIdentity.js';
+import { CodeHostApiError } from '../src/core/ports.js';
 import type { ProcessRunner } from '../src/core/process.js';
 import { silentLogger, validRawConfig } from './helpers/fixtures.js';
 
@@ -105,8 +106,23 @@ describe('gh identity', () => {
     expect(calls).toEqual([['gh', 'api', 'user', '--jq', '.login']]);
   });
 
-  it('fails when gh is not logged in', async () => {
+  it('fails when gh is not logged in: an auth failure', async () => {
     const run: ProcessRunner = async () => ({ code: 1, stdout: '', stderr: 'gh auth login required' });
-    await expect(new GhIdentity(run).activeLogin()).rejects.toThrow(/gh auth login/);
+    const err = await new GhIdentity(run).activeLogin().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CodeHostApiError);
+    expect(err).toMatchObject({ status: 401, options: { authFailed: true } });
+    expect(String(err)).toMatch(/gh auth login/);
+  });
+
+  it('a timeout, a network error or a 5xx is a plain failure (retried), not an auth failure', async () => {
+    for (const r of [
+      { code: 1, stdout: '', stderr: '', timedOut: true },
+      { code: 1, stdout: '', stderr: 'error connecting to api.github.com' },
+      { code: 1, stdout: '', stderr: 'gh: Server Error (HTTP 502)' },
+    ]) {
+      const err = await new GhIdentity(async () => r).activeLogin().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toBeInstanceOf(CodeHostApiError);
+    }
   });
 });

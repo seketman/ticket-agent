@@ -8,6 +8,7 @@ import type { Logger } from '../../logging/logger.js';
 import { excerpt } from '../../logging/redact.js';
 import { isInside } from '../../core/pathUtil.js';
 import { killTree, type ProcessRunner } from '../../core/process.js';
+import { abortableSleep } from '../../core/time.js';
 import { shellInvocation } from '../../core/testRunner.js';
 import { APP_OUTPUT_EXCERPT_CHARS, describeStop } from '../../core/smoke.js';
 import {
@@ -86,19 +87,7 @@ export async function probeLoopbackPort(port: number, timeoutMs = 1000): Promise
 /** How often the ports are probed again after the kills, until free or the grace ends. */
 export const PORT_RECHECK_MS = 250;
 
-/** Waits `ms`, or less when `signal` aborts; whichever wins, the other's timer or listener is removed. */
-const sleep = (ms: number, signal?: AbortSignal) =>
-  new Promise<void>((resolve) => {
-    const onAbort = () => {
-      clearTimeout(t);
-      resolve();
-    };
-    const t = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
+const sleep = abortableSleep;
 
 /**
  * Whether stop() kills a process's tree. POSIX: always, by process group,

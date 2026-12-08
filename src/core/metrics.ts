@@ -252,7 +252,7 @@ export interface TicketMetrics extends Timings {
   title: string;
   /** The approved estimate. */
   estimateHours: number | null;
-  /** When the ticket was completed (SMOKE_PASSED until M4's Gate 2). */
+  /** When the ticket was completed: the merge (M3 recorded SMOKE_PASSED). */
   completedAt: string;
   /** Null when the diff could not be read. */
   loc: LocStats | null;

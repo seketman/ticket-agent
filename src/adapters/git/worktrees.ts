@@ -3,7 +3,8 @@ import path from 'node:path';
 import type { Logger } from '../../logging/logger.js';
 import { excerpt } from '../../logging/redact.js';
 import type { ProcessResult, ProcessRunner } from '../../core/process.js';
-import { isInside, safeId } from '../../core/pathUtil.js';
+import { isSafeBranchName } from '../../core/codeHostText.js';
+import { isInside } from '../../core/pathUtil.js';
 import { MINUTE_MS } from '../../core/time.js';
 import type { CloneTrust } from '../../storage/ticketStore.js';
 import { HALF_MADE_STDERR, NO_PUSH_URL, safeGit } from './agentClone.js';
@@ -13,17 +14,17 @@ export const MAX_SLUG_CHARS = 40;
 
 /**
  * A branch-safe slug of a ticket title: ASCII letters and digits only
- * (accents dropped), lowercase, words joined by "-", at most `max` characters.
- * Never empty.
+ * (accents dropped), lowercase, words joined by `separator` ("-" or "_"), at
+ * most `max` characters. Never empty.
  */
-export function slugify(title: string, max = MAX_SLUG_CHARS): string {
+export function slugify(title: string, max = MAX_SLUG_CHARS, separator: '-' | '_' = '-'): string {
   const ascii = title.normalize('NFKD').replace(/[̀-ͯ]/g, '');
   const slug = ascii
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
+    .replace(/[^a-z0-9]+/g, separator)
+    .replace(/^[-_]+|[-_]+$/g, '')
     .slice(0, max)
-    .replace(/-+$/g, '');
+    .replace(/[-_]+$/g, '');
   return slug || 'ticket';
 }
 
@@ -31,9 +32,9 @@ export function slugify(title: string, max = MAX_SLUG_CHARS): string {
 export const BRANCH_PATTERN = /^(?!\/)(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*\/$)(?!.*\.lock$)[A-Za-z0-9/_.{}-]+$/;
 
 /** The ticket branch: `pattern` with `{id}` and `{slug}` filled in. Throws when the result is not a safe branch name. */
-export function branchName(pattern: string, id: string | number, title: string): string {
-  const name = pattern.replace(/\{id\}/g, String(id)).replace(/\{slug\}/g, slugify(title));
-  if (!/^[A-Za-z0-9][A-Za-z0-9/_.-]*$/.test(name) || /\.\.|\/\/|\/$|\.lock$|@\{/.test(name)) {
+export function branchName(pattern: string, id: string | number, title: string, separator: '-' | '_' = '-'): string {
+  const name = pattern.replace(/\{id\}/g, String(id)).replace(/\{slug\}/g, slugify(title, MAX_SLUG_CHARS, separator));
+  if (!isSafeBranchName(name)) {
     throw new Error(`"${name}" (from codeHost.git.branchPattern) is not a safe branch name.`);
   }
   return name;
@@ -60,8 +61,9 @@ export interface WorktreeOptions {
   /** The agent's workspace; both directories lie inside it. */
   workspaceRoot: string;
   remote: string;
+  /** The base and protected branches: never deleted from the clone, whatever a ticket records. */
+  protectedBranches?: readonly string[];
 }
-
 
 /** Refs whose creation is an isolation problem, not just logged. */
 const REWRITING_REFS = /^refs\/(replace|notes|original)\//;
@@ -82,6 +84,14 @@ const WORKTREE_ADD_TIMEOUT_MS = 10 * MINUTE_MS;
  * Every git call here runs with `safeGit` flags (no hooks, no fsmonitor): a
  * model with a shell could have written hooks or config into the shared `.git`.
  */
+/** A removal refused by its own safety checks (a path outside the worktrees directory, an unsafe or protected branch): a retry cannot fix it. */
+export class WorktreeRefusal extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorktreeRefusal';
+  }
+}
+
 export class TicketWorktrees {
   private readonly safe: string[];
 
@@ -118,9 +128,11 @@ export class TicketWorktrees {
         return dir;
       }
       // Safe to delete: dirFor() keeps it inside worktreesDir, which the constructor checked.
-      if (!isInside(dir, this.opts.worktreesDir)) throw new Error(`Refusing to remove "${dir}": it is outside the worktrees directory.`);
+      if (!isInside(dir, this.opts.worktreesDir)) throw new WorktreeRefusal(`Refusing to remove "${dir}": it is outside the worktrees directory.`);
       this.logger.warn('worktree.recreated', { ticketId, branch });
-      await this.probe(['-C', clone, 'worktree', 'remove', '--force', dir]);
+      const res = await this.probe(['-C', clone, 'worktree', 'remove', '--force', dir]);
+      // Not fatal: the folder is removed below and `worktree prune` drops the registration.
+      if (res.code !== 0) this.logger.warn('worktree.remove-git-failed', { ticketId, code: res.code, stderr: excerpt(res.stderr, 300) });
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
     await this.git(['-C', clone, 'worktree', 'prune']);
@@ -182,6 +194,57 @@ export class TicketWorktrees {
   async log(dir: string, baseCommit: string, max = 50): Promise<string[]> {
     const out = await this.git(['-C', dir, 'log', '--no-decorate', '--format=%h %s', `-${max}`, `${baseCommit}..HEAD`]);
     return out.stdout.split(/\r?\n/).filter(Boolean);
+  }
+
+  /** M4: the branch's commits since `baseCommit`, oldest first, with subject and body (the squash commit's body). */
+  async messages(dir: string, baseCommit: string, max = 200): Promise<Array<{ subject: string; body: string }>> {
+    // Record and field separators: a subject or body cannot hold them.
+    const out = await this.git(['-C', dir, 'log', '--no-decorate', '--reverse', '--format=%x1e%s%x1f%b', `-${max}`, `${baseCommit}..HEAD`]);
+    return out.stdout
+      .split('\x1e')
+      .filter((r) => r.trim())
+      .map((r) => {
+        const [subject, body] = r.split('\x1f');
+        return { subject: (subject ?? '').trim(), body: (body ?? '').trim() };
+      });
+  }
+
+  /**
+   * M4: whether `ancestor` is in the history of `descendant` (a push of
+   * `descendant` over `ancestor` fast-forwards). A commit the clone does not
+   * have (it went with a re-created clone) is not an ancestor.
+   */
+  async isAncestor(dir: string, ancestor: string, descendant: string): Promise<boolean> {
+    if ((await this.probe(['-C', dir, 'cat-file', '-e', `${ancestor}^{commit}`])).code !== 0) return false;
+    const res = await this.probe(['-C', dir, 'merge-base', '--is-ancestor', ancestor, descendant]);
+    if (res.code === 0 || res.code === 1) return res.code === 0;
+    throw new Error(`git merge-base --is-ancestor failed (exit ${res.code}): ${excerpt(res.stderr, 300)}`);
+  }
+
+  /**
+   * M4, at RESOLVED (open item 26): removes the ticket's worktree and then
+   * its local branch from the clone. Only inside `worktreesDir`. The caller
+   * drops the branch from the clone's trusted state first, so the deletion is
+   * never taken for an isolation problem.
+   */
+  async remove(ticketId: string, branch: string): Promise<void> {
+    const dir = this.dirFor(ticketId);
+    const clone = this.opts.cloneDir;
+    if (!isInside(dir, this.opts.worktreesDir)) throw new WorktreeRefusal(`Refusing to remove "${dir}": it is outside the worktrees directory.`);
+    // The recorded branch is state the agent reads back: checked again before anything is removed.
+    if (!isSafeBranchName(branch) || this.opts.protectedBranches?.includes(branch)) {
+      throw new WorktreeRefusal(`Refusing to delete the branch "${branch}": not a safe ticket branch name, or the base or a protected branch.`);
+    }
+    if (existsSync(dir)) {
+      const res = await this.probe(['-C', clone, 'worktree', 'remove', '--force', dir]);
+      // Not fatal: the folder is removed below and `worktree prune` drops the registration.
+      if (res.code !== 0) this.logger.warn('worktree.remove-git-failed', { ticketId, code: res.code, stderr: excerpt(res.stderr, 300) });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
+    await this.git(['-C', clone, 'worktree', 'prune']);
+    const exists = (await this.probe(['-C', clone, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0;
+    if (exists) await this.git(['-C', clone, 'branch', '-D', branch]);
+    this.logger.info('worktree.removed', { ticketId, branch, branchDeleted: exists });
   }
 
   /** `git diff <base>...HEAD`, its stat, and whether the diff was cut at `MAX_DIFF_CHARS`. */

@@ -24,6 +24,7 @@ import {
 } from './orchestrator.js';
 import { localMailboxPaths, writeLocalReply } from './adapters/local/mailbox.js';
 import { SandboxWorkItemWriter } from './adapters/sandbox/workItemWriter.js';
+import { SandboxCodeHost } from './adapters/sandbox/codeHost.js';
 import { DpapiSecretBackend } from './secrets/dpapi.js';
 import { openDatabase, openDatabaseReadOnly } from './storage/db.js';
 import { Inbox } from './storage/inbox.js';
@@ -128,7 +129,7 @@ async function reply(configPath: string, args: string[]): Promise<number> {
 }
 
 const describeMode = (config: Config) =>
-  `Mode: ${config.sandbox ? 'sandbox (tracker writes recorded locally, never sent)' : 'live (tracker writes are sent)'}; mailbox: ${config.mailbox.adapter}\n`;
+  `Mode: ${config.sandbox ? 'sandbox (tracker and code-host writes recorded locally, never sent)' : 'live (tracker and code-host writes are sent)'}; mailbox: ${config.mailbox.adapter}\n`;
 
 /** Read-only view of the state database: opened read-only, never migrated. */
 async function status(configPath: string): Promise<number> {
@@ -152,6 +153,12 @@ async function status(configPath: string): Promise<number> {
       const m = metrics.get(t.id);
       if (m) process.stdout.write(`    ${formatMetrics(m)}\n`);
       for (const w of writes.list(t.id)) process.stdout.write(`    sandbox ${w.operation} ${printable(JSON.stringify(w.payload))}\n`);
+    }
+    // M4: what the sandbox code host recorded (pushes, PRs, merges, issue edits); bodies stay in the database.
+    for (const w of new SandboxCodeHost(db, config.codeHost.repo, { info: () => {} }).list()) {
+      const p = w.payload as Record<string, unknown>;
+      const detail = ['sha', 'title', 'mergeSha'].filter((k) => typeof p[k] === 'string').map((k) => `${k}=${printable(String(p[k])).slice(0, 80)}`);
+      process.stdout.write(`sandbox code host: ${w.operation} ${printable(w.target)}${detail.length ? ` (${detail.join(', ')})` : ''}\n`);
     }
     const dead = new Inbox(db).deadLetters();
     if (dead.length) process.stdout.write(`${dead.length} dead-lettered inbox event(s): ${dead.map((e) => `${e.kind}:${e.sourceId}`).join(', ')}\n`);

@@ -45,6 +45,8 @@ export interface TicketRow {
   reviewRounds: number;
   /** Failed smoke tests (each sent to a fix) since the last reset (M3). */
   fixCycles: number;
+  /** CHANGES replies at Gate 2 (each sent to a fix) since the last reset (M4). */
+  ownerChanges: number;
   updatedAt: string;
 }
 
@@ -102,14 +104,69 @@ export interface WorkState {
   smoke?: SmokeRecord;
   /** M3: smoke runs started for this ticket; numbers the artifacts folders `smoke-<n>`. */
   smokeRuns?: number;
-  /** M3: what the current fix fixes: review findings (default) or a failed smoke test. */
-  fixSource?: 'review' | 'smoke';
+  /** What the current fix fixes: review findings (default), a failed smoke test (M3) or the owner's CHANGES at Gate 2 (M4). */
+  fixSource?: 'review' | 'smoke' | 'owner';
+  /** M4: the owner's CHANGES text and its number, set with fixSource 'owner'. */
+  ownerChange?: { n: number; text: string };
+  /** M4: a RETRY after the owner-changes limit: the replayed CHANGES reply is applied once past the limit. */
+  ownerChangeWaived?: boolean;
   /** M3: the fix cycle a smoke fix belongs to, set with fixSource 'smoke' (the fix prompt names it). */
   smokeFixCycle?: number;
   /** M3: app processes started and not yet stopped (cleared after a verified stop); a crash leaves them here. */
   app?: Array<{ name: string; pid: number }>;
-  /** When the ticket was completed (SMOKE_PASSED until M4): its Finish Date and the metrics' end, stored once for replays. */
+  /**
+   * When the ticket was completed: its Finish Date and the metrics' end, stored once for replays. M4: set
+   * when the PR is merged; cleared when the owner's CHANGES send it back to work. A ticket M3 completed at
+   * SMOKE_PASSED keeps the value M3 set (see finishDateWritten).
+   */
   completedAt?: string;
+  /** The Finish Date was already written with completedAt (M3 wrote it at SMOKE_PASSED): not written again at RESOLVED. */
+  finishDateWritten?: boolean;
+  /** M4: a manual deployment step the implement or fix run reported (untrusted model text, bounded); feeds the tracking block. */
+  deployNote?: string;
+  /** M4: the HEAD last pushed to the ticket branch on the code host. */
+  pushedHead?: string;
+  /** M4: the code-host mode that recorded pushedHead, pr and merge (open item 37: sandbox progress is never taken for real). */
+  hostMode?: 'sandbox' | 'live';
+  /** M4: the mode the Gate 1 tracker writes were made in (absent: before M4, treated as sandbox when it matters). */
+  trackerMode?: 'sandbox' | 'live';
+  /** M4: the ticket's progress came from sandbox mode and was redone live: Gate 2 says the measured hours include the sandbox time. */
+  sandboxCarryover?: boolean;
+  /**
+   * M4 (open item 38): the branch pushed to on the code host when it is not the local branch: after the
+   * history diverged from what was pushed (a re-created clone), the work goes to `<branch>-<n>`, never by
+   * force-push. `branchGeneration` is that n.
+   */
+  pushBranch?: string;
+  branchGeneration?: number;
+  /** M4: the PRs of abandoned remote branches, each closed with a pointer once the new PR is open. */
+  supersededPrs?: Array<{ number: number; url: string }>;
+  /** M4: the ticket's pull request. */
+  pr?: { number: number; url: string };
+  /**
+   * M4: the approved merge and how far it got. Each step is recorded when done, so a replay (or a
+   * RETRY after a block in MERGING) continues from the first step not done and never merges twice.
+   */
+  merge?: {
+    /** The HEAD reviewed and smoke-tested: the PR's head must be exactly this commit. */
+    head: string;
+    /** Completed Work: the measured hours shown at Gate 2, or the owner's `hours=`. */
+    hours: number;
+    hoursOverridden: boolean;
+    mergeSha?: string;
+    /** The tracking-issue block was appended (or no tracking issue is configured); runs after the tracker writes. */
+    issueDone?: boolean;
+    /** Completed Work, Remaining Work, Finish Date and the Resolved state were written. */
+    trackerDone?: boolean;
+    /** The ticket's metrics were recorded (they read the worktree, so before the removal). */
+    metricsDone?: boolean;
+    /** The worktree and local branch were removed. */
+    cleanup?: boolean;
+    /** The removal failed after its retries; the startup sweep tries again. */
+    cleanupFailed?: boolean;
+    /** When the last removal failed; the startup sweep tries the oldest failures first. */
+    cleanupFailedAt?: string;
+  };
 }
 
 /**
@@ -165,6 +222,7 @@ interface RawTicket {
   work: string | null;
   review_rounds: number;
   fix_cycles: number;
+  owner_changes: number;
   updated_at: string;
 }
 
@@ -301,7 +359,9 @@ export class TicketStore {
 
   /** Forgets the ticket's branch, base and work state: the implementation starts again from the current base. */
   resetWork(id: string): void {
-    this.db.prepare('UPDATE tickets SET branch = NULL, base_commit = NULL, work = NULL, review_rounds = 0, fix_cycles = 0, updated_at = ? WHERE id = ?').run(this.now().toISOString(), id);
+    this.db
+      .prepare('UPDATE tickets SET branch = NULL, base_commit = NULL, work = NULL, review_rounds = 0, fix_cycles = 0, owner_changes = 0, updated_at = ? WHERE id = ?')
+      .run(this.now().toISOString(), id);
   }
 
   setTrustedClone(trust: CloneTrust): void {
@@ -319,6 +379,17 @@ export class TicketStore {
   /** A RETRY after the smoke limit gives the ticket a fresh budget of fix cycles. */
   resetFixCycles(id: string): void {
     this.db.prepare('UPDATE tickets SET fix_cycles = 0, updated_at = ? WHERE id = ?').run(this.now().toISOString(), id);
+  }
+
+  /** Counts a CHANGES reply at Gate 2 sent to a fix (M4); returns the new count. */
+  addOwnerChange(id: string): number {
+    this.db.prepare('UPDATE tickets SET owner_changes = owner_changes + 1, updated_at = ? WHERE id = ?').run(this.now().toISOString(), id);
+    return this.get(id)?.ownerChanges ?? 0;
+  }
+
+  /** A RETRY after the owner-changes limit gives the ticket a fresh budget of CHANGES replies. */
+  resetOwnerChanges(id: string): void {
+    this.db.prepare('UPDATE tickets SET owner_changes = 0, updated_at = ? WHERE id = ?').run(this.now().toISOString(), id);
   }
 
   resetReviewRounds(id: string): void {
@@ -408,6 +479,20 @@ export class TicketStore {
       )
       .all(ticketId) as Array<{ text: string | null }>;
     return rows.map((r) => r.text).filter((t): t is string => typeof t === 'string' && t.length > 0);
+  }
+
+  /**
+   * The ticket's Start Date: the approval time APPROVE wrote at Gate 1 (stored in the reply from M4 on),
+   * else, for a ticket approved before M4, when the estimate gate's APPROVE was consumed (the same moment,
+   * to within the reply's processing). Null when the ticket was never approved.
+   */
+  approvalStart(ticketId: string): string | null {
+    const row = this.db
+      .prepare(
+        "SELECT json_extract(reply, '$.startDate') AS start, consumed_at FROM approvals WHERE ticket_id = ? AND gate = 'estimate' AND json_extract(reply, '$.kind') = 'approve' ORDER BY id DESC LIMIT 1",
+      )
+      .get(ticketId) as { start: string | null; consumed_at: string | null } | undefined;
+    return row ? (row.start ?? row.consumed_at) : null;
   }
 
   /** Consumes a gate's nonce. False when it was already consumed: each nonce is answered once. */
@@ -501,6 +586,7 @@ function toTicket(r: RawTicket): TicketRow {
     work: (parse(r.work ?? null) as WorkState | null) ?? {},
     reviewRounds: Number(r.review_rounds ?? 0),
     fixCycles: Number(r.fix_cycles ?? 0),
+    ownerChanges: Number(r.owner_changes ?? 0),
     updatedAt: r.updated_at,
   };
 }

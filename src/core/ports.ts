@@ -5,9 +5,10 @@
  *
  * Implemented: `WorkItemReader`, `WorkItemDetailReader` and `WorkItemWriter`
  * (Azure DevOps; a sandbox writer records instead of sending),
- * `CodeHostIdentity` and `StatusPublisher` (GitHub), and `ApprovalMailbox` /
- * `Notifier` (the local mailbox; Graph is deferred). The rest is declared here
- * for later milestones.
+ * `CodeHostIdentity`, `CodeHostOperations` (GitHub through `gh` and git; M4: a
+ * sandbox code host records instead of sending) and `StatusPublisher`
+ * (GitHub), `AppRunner`, and `ApprovalMailbox` / `Notifier` (the local
+ * mailbox; Graph is deferred). The rest is declared here for later milestones.
  */
 
 // Type-only, so erased at runtime: no import cycle with poller.ts, which imports this module.
@@ -77,9 +78,10 @@ export interface WorkItemWriter {
   setState(id: number, state: string): Promise<void>;
   /** At APPROVE: Original Estimate and Start Date (ISO 8601 UTC, the approval time). No Finish Date. */
   writeEstimate(id: number, hours: number, startDate: string): Promise<void>;
-  /** At completion: Finish Date (ISO 8601 UTC). */
+  /** At completion (M4: the Resolved point): Finish Date (ISO 8601 UTC). */
   writeFinishDate(id: number, finishDate: string): Promise<void>;
-  logCompletedWork(id: number, hours: number, range: TimeRange): Promise<void>;
+  /** At Resolved (M4): Completed Work = `hours` and Remaining Work = 0. A set, not an add: a replay writes the same values. */
+  logCompletedWork(id: number, hours: number): Promise<void>;
   addComment(id: number, markdown: string): Promise<void>;
 }
 
@@ -92,22 +94,77 @@ export interface CodeHostIdentity {
   activeLogin(): Promise<string>;
 }
 
+/** A pull request as the code host reports it. */
 export interface PullRequest {
   number: number;
+  /** Web URL. */
   url: string;
   headBranch: string;
   baseBranch: string;
+  /** The commit the PR's head branch points at. */
+  headSha: string;
+  title: string;
+  body: string;
   state: 'open' | 'merged' | 'closed';
-  mergeable: boolean | null;
+  /** The merge commit (the squash commit), once merged. */
+  mergeSha: string | null;
 }
 
+/** An issue body as last read, with the time it last changed (for a re-read before writing). */
+export interface IssueSnapshot {
+  body: string;
+  updatedAt: string;
+}
+
+/**
+ * A code-host API call that failed with an answer: the HTTP status when known,
+ * and what the workflow needs to decide between retrying and blocking.
+ */
+export class CodeHostApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number | null,
+    readonly options: {
+      retryAfterSeconds?: number;
+      rateLimited?: boolean;
+      authFailed?: boolean;
+      /** A refusal a retry cannot fix, with what to check (e.g. a push that is not a fast-forward). */
+      refusal?: string;
+      /** What the code host itself answered (its message, else the response body), without the request line or path. */
+      answer?: string;
+    } = {},
+  ) {
+    super(message);
+    this.name = 'CodeHostApiError';
+  }
+}
+
+/**
+ * Code-host writes and the reads they depend on (M4). Orchestrator-only: the
+ * model never holds them. The caller re-verifies the identity (CodeHostIdentity)
+ * before every write; a sandbox adapter records the writes instead.
+ */
 export interface CodeHostOperations {
-  ensureClone(targetDir: string): Promise<void>;
-  createBranch(repoDir: string, branch: string, fromBranch: string): Promise<void>;
-  findPullRequest(headBranch: string): Promise<PullRequest | null>;
+  /**
+   * Pushes `sha` to `refs/heads/<branch>` at the explicit `url` (never through
+   * the clone's remote, whose push URL is blocked), from the worktree `dir`.
+   */
+  pushBranch(input: { dir: string; url: string; branch: string; sha: string }): Promise<void>;
+  /** The open pull request from `headBranch` into `baseBranch`, or null. */
+  findOpenPullRequest(headBranch: string, baseBranch: string): Promise<PullRequest | null>;
+  getPullRequest(prNumber: number): Promise<PullRequest>;
   openPullRequest(input: { headBranch: string; baseBranch: string; title: string; body: string }): Promise<PullRequest>;
-  /** Orchestrator-only. Must be idempotent: merging an already-merged PR is a no-op. */
-  mergePullRequest(prNumber: number): Promise<void>;
+  editPullRequest(prNumber: number, input: { title: string; body: string }): Promise<void>;
+  /**
+   * Squash-merges the PR with the given commit subject and body, only if its
+   * head is still `expectedHeadSha` (the code host refuses otherwise). Returns
+   * the merge commit.
+   */
+  mergePullRequest(prNumber: number, input: { subject: string; body: string; expectedHeadSha: string }): Promise<{ mergeSha: string }>;
+  /** Comments `comment` on the PR, then closes it unmerged (a PR superseded by a new one). */
+  closePullRequest(prNumber: number, comment: string): Promise<void>;
+  getIssue(repo: string, issueNumber: number): Promise<IssueSnapshot>;
+  editIssueBody(repo: string, issueNumber: number, body: string): Promise<void>;
 }
 
 export type CodeHost = CodeHostIdentity & CodeHostOperations;
@@ -234,7 +291,7 @@ export interface AppRunner {
 
 // ------------------------------------------------------------------- notifier
 
-export type NotificationKind = 'startup' | 'error' | 'blocked' | 'auth-expiry' | 'digest' | 'reassigned' | 'overlap' | 'smoke-passed';
+export type NotificationKind = 'startup' | 'error' | 'blocked' | 'auth-expiry' | 'digest' | 'reassigned' | 'overlap';
 
 export interface Notifier {
   notify(kind: NotificationKind, subject: string, body: string): Promise<void>;

@@ -350,7 +350,10 @@ export class Worker {
           return;
         }
         this.settleRepoOutage(event.id, syncFailed);
-        inbox.fail(event, message, retryDelay(event.attempts, this.deps.retryDelaysMs));
+        // A rate limit's Retry-After (PhaseError.retryAfterMs) is a floor on the usual backoff.
+        const retryAfterMs = (err as { retryAfterMs?: unknown }).retryAfterMs;
+        const delay = retryDelay(event.attempts, this.deps.retryDelaysMs);
+        inbox.fail(event, message, typeof retryAfterMs === 'number' && retryAfterMs > delay ? retryAfterMs : delay);
       } catch (inner) {
         // The lease still expires, so the event comes back; the failure is not lost.
         logger.error('event.fail-record-failed', { eventId: event.id, ...errorFields(inner) });

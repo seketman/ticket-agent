@@ -6,6 +6,8 @@ import type { Logger } from '../logging/logger.js';
 import { errorFields } from '../logging/logger.js';
 import { excerpt } from '../logging/redact.js';
 import { transaction } from '../storage/db.js';
+import { mustHold, PhaseError, same } from './workflowShared.js';
+import { type CodeHostDeps, hasSandboxOnlyProgress, MergeWorkflow, OWNER_CHANGES_LIMIT_STEP, SANDBOX_CARRYOVER_STEP } from './mergeWorkflow.js';
 import type { z } from 'zod';
 import { GATE_REPLY, type Inbox, type InboxEvent, NEW_ASSIGNMENT, PHASE } from '../storage/inbox.js';
 import { type ReviewRecord, TERMINAL_STATES, type TestRun, type TicketRow, type TicketState, type TicketStore, type WorkState } from '../storage/ticketStore.js';
@@ -14,7 +16,7 @@ import type { VerifyResult, WorkSnapshot } from '../adapters/git/worktrees.js';
 import { MINUTE_MS } from './time.js';
 import { type Analysis, type AnalyzeContext, analysisSchema, analyzePrompt, analyzeRequest, analyzeWithAnswersPrompt, reanalyzePrompt } from './analyze.js';
 import type { ClaudeRunRequest, ClaudeRunResult } from './claude.js';
-import { blockEmail, gate1Email, smokePassedEmail } from './gateEmail.js';
+import { blockEmail, gate1Email } from './gateEmail.js';
 import {
   acceptanceCriteria,
   APP_OUTPUT_EXCERPT_CHARS,
@@ -47,6 +49,7 @@ import {
 import { escapeHtml } from './html.js';
 import { type CalibrationEntry, calibrationEntry, computeTimings, type LocStats, parseNumstat, snapshotTitle } from './metrics.js';
 import { MetricsStore } from '../storage/metricsStore.js';
+import { deployNoteText } from './codeHostText.js';
 import {
   type AppOutput,
   type AppRunner,
@@ -82,6 +85,12 @@ export interface Worktrees {
   diff(dir: string, baseCommit: string): Promise<{ stat: string; diff: string; truncated: boolean }>;
   /** `git diff --numstat -z --no-renames <base>...HEAD`, raw: the ticket metrics' lines of code. */
   numstat(dir: string, baseCommit: string): Promise<string>;
+  /** M4: the branch's commits since the base, oldest first, with subject and body (PR body and squash body). */
+  messages(dir: string, baseCommit: string): Promise<Array<{ subject: string; body: string }>>;
+  /** M4: whether `ancestor` is in the history of `descendant` (false for a commit the clone does not have). */
+  isAncestor(dir: string, ancestor: string, descendant: string): Promise<boolean>;
+  /** M4, at RESOLVED: removes the ticket's worktree and its local branch from the clone. */
+  remove(ticketId: string, branch: string): Promise<void>;
   snapshot(): Promise<WorkSnapshot>;
   isolation(trusted: WorkSnapshot, ownBranch: string | null): Promise<{ current: WorkSnapshot; problems: string[] }>;
   verify(dir: string, branch: string, baseCommit: string, trusted: WorkSnapshot, mustMoveFrom: string | null): Promise<VerifyResult>;
@@ -109,8 +118,30 @@ export interface SmokeDeps {
   signal?: AbortSignal;
 }
 
+export { FINISH_DATE_STEP, PhaseError } from './workflowShared.js';
+
+/** M4 (open item 37): the states whose code-host progress a live startup checks for sandbox-only records. */
+const CARRYOVER_STATES: ReadonlySet<TicketState> = new Set(['SMOKE_PASSED', 'OPENING_PR', 'AWAITING_MERGE', 'MERGING']);
+export {
+  type CodeHostDeps,
+  CODE_HOST_IDENTITY_STEP,
+  MERGING_REASSIGNED_STEP,
+  OWNER_CHANGES_LIMIT_STEP,
+  PR_CLOSED_STEP,
+  PR_HEAD_MISMATCH_STEP,
+  PROTECTED_REMOTE_STEP,
+  SANDBOX_CARRYOVER_STEP,
+} from './mergeWorkflow.js';
+
 /** The phases the workflow enqueues for itself, and the state each one runs in. */
-export const PHASE_STATES = { implement: 'IMPLEMENTING', review: 'REVIEWING', fix: 'FIXING', smoke: 'SMOKE_TESTING' } as const satisfies Record<string, TicketState>;
+export const PHASE_STATES = {
+  implement: 'IMPLEMENTING',
+  review: 'REVIEWING',
+  fix: 'FIXING',
+  smoke: 'SMOKE_TESTING',
+  pr: 'OPENING_PR',
+  merge: 'MERGING',
+} as const satisfies Record<string, TicketState>;
 export type WorkPhase = keyof typeof PHASE_STATES;
 
 /** Payload of a phase inbox event. */
@@ -139,9 +170,6 @@ export const SHELL_NEEDS_SANDBOX =
 
 /** The step of a block raised when reviews keep finding problems; RETRY gives the ticket a fresh budget of rounds. */
 export const REVIEW_LIMIT_STEP = 'review-limit';
-
-/** The step of a failed Finish Date write at completion; RETRY replays the smoke event, which reuses the stored verdict. */
-export const FINISH_DATE_STEP = 'finish-date';
 
 /** M3: the step of a block raised when smoke tests keep failing; RETRY gives the ticket a fresh budget of fix cycles. */
 export const SMOKE_LIMIT_STEP = 'smoke-limit';
@@ -188,6 +216,8 @@ export interface WorkflowDeps {
   prepareRepo: () => Promise<PreparedRepo>;
   /** Implement, review and fix. Absent: phase events are logged and dropped (the M1 harness). */
   work?: WorkDeps;
+  /** M4: PR, Gate 2 and merge. Absent: tickets wait in OPENING_PR (the pr phase event is logged and dropped). */
+  codeHost?: CodeHostDeps;
   /** Appends one line per run to the ticket's log. */
   runLog?: (ticketId: string, record: Record<string, unknown>) => void;
   logger: Logger;
@@ -201,8 +231,6 @@ export interface GateReplyPayload {
   reply: IncomingReply;
 }
 
-const same = (a: string | null | undefined, b: string) => !!a && a.trim().toLowerCase() === b.trim().toLowerCase();
-
 /**
  * The step of a PhaseError raised when the agent's clone cannot be brought to
  * the base branch. The worker treats it as an outage of a shared dependency,
@@ -210,36 +238,11 @@ const same = (a: string | null | undefined, b: string) => !!a && a.trim().toLowe
  */
 export const SYNC_REPO_STEP = 'sync-repo';
 
-/**
- * Inside a transaction: throws, rolling it back, when a guarded update matched
- * nothing (the gate was consumed or the ticket moved meanwhile). Nothing of a
- * lost race is committed; the replay re-reads the state and decides again.
- */
-function mustHold(ok: boolean, what: string): void {
-  if (!ok) throw new Error(`${what}: the ticket or its gate changed meanwhile; nothing was committed.`);
-}
-
 /** One line on a review for a block reason: counts by severity and failing tests. */
 function reviewSummaryText(review: ReviewRecord, threshold: string): string {
   const failing = review.tests.filter((t) => !t.passed).map((t) => t.command);
   const counts = ['blocker', 'major', 'minor', 'nit'].map((s) => `${review.findings.filter((f) => f.severity === s).length} ${s}`).join(', ');
   return `Last review: ${counts} (threshold ${threshold})${failing.length ? `; failing tests: ${failing.join(', ')}` : ''}.`;
-}
-
-/** Thrown when a phase fails; the worker retries the event and blocks the ticket on the last attempt. */
-export class PhaseError extends Error {
-  /** Block the ticket on this attempt instead of retrying (e.g. a shell run reached outside its worktree). */
-  readonly blockNow: boolean;
-
-  constructor(
-    message: string,
-    readonly step: string,
-    options: { blockNow?: boolean } = {},
-  ) {
-    super(message);
-    this.name = 'PhaseError';
-    this.blockNow = options.blockNow === true;
-  }
 }
 
 /**
@@ -258,11 +261,29 @@ export class TicketWorkflow {
   private readonly blockReasons = new Map<string, { step: string; reason: string }>();
   private repoSyncs = 0;
   private readonly metrics: MetricsStore;
+  /** M4: PR, Gate 2 and merge. */
+  private readonly mergeFlow: MergeWorkflow;
 
   constructor(private readonly deps: WorkflowDeps) {
     this.now = deps.now ?? (() => new Date());
     this.nonce = deps.nonce ?? (() => randomBytes(6).toString('hex'));
     this.metrics = new MetricsStore(deps.db, this.now);
+    this.mergeFlow = new MergeWorkflow(
+      deps,
+      {
+        worktreeFor: (t, d, w) => this.worktreeFor(t, d, w),
+        trustedState: (t, w, b, when) => this.trustedState(t, w, b, when),
+        gitStep: (fn, step) => this.gitStep(fn, step),
+        enqueuePhase: (id, phase) => this.enqueuePhase(id, phase),
+        blockTicket: (id, step, event, reason) => this.blockTicket(id, step, event, reason),
+        tellOwner: (t, m) => this.tellOwner(t, m),
+        ownerKeywords: () => this.ownerKeywords(),
+        recordMetrics: (t, title, w, at, completedAt) => this.recordMetrics(t, title, w, at, completedAt),
+        ownedDetail: (t) => this.ownedDetail(t),
+      },
+      this.now,
+      this.nonce,
+    );
   }
 
   /** How many times the agent's clone reached the base branch; the worker ends a repo outage when it grows. */
@@ -388,6 +409,7 @@ export class TicketWorkflow {
       }
       return this.retryBlocked(ticket, payload.nonce);
     }
+    if (gate.gate === 'merge') return this.mergeFlow.onMergeGateReply(ticket, payload, keywords);
     if (gate.gate !== 'estimate') {
       logger.warn('gate.unsupported', { ticketId: gate.ticketId, gate: gate.gate });
       return;
@@ -441,10 +463,12 @@ export class TicketWorkflow {
     await writer.setState(id, config.workItems.states.active);
     await writer.writeEstimate(id, analysis.estimateHours, startDate);
     transaction(this.deps.db, () => {
-      mustHold(store.consumeGate(nonce, { kind: 'approve' }), 'APPROVE');
+      // The Start Date is kept with the reply: Gate 2 measures the hours to log from it.
+      mustHold(store.consumeGate(nonce, { kind: 'approve', startDate }), 'APPROVE');
       // A range proposed before range planning was retired is dropped, not reserved.
       store.release(ticket.id);
       mustHold(store.setState(ticket.id, 'IMPLEMENTING', 'AWAITING_ESTIMATE'), 'APPROVE');
+      store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, trackerMode: config.sandbox ? 'sandbox' : 'live' });
       this.enqueuePhase(ticket.id, 'implement');
     });
     logger.info('ticket.approved', { ticketId: ticket.id, hours: analysis.estimateHours, startDate, sandbox: config.sandbox });
@@ -535,6 +559,17 @@ export class TicketWorkflow {
       logger.warn('workflow.phase-unavailable', { ticketId: ticket.id, phase: payload.phase });
       return;
     }
+    if (payload.phase === 'pr' || payload.phase === 'merge') {
+      const ch = this.deps.codeHost;
+      if (!ch) {
+        logger.warn('workflow.phase-unavailable', { ticketId: ticket.id, phase: payload.phase });
+        return;
+      }
+      if (payload.phase === 'merge') return this.mergeFlow.merge(ticket, work, ch);
+      const owned = await this.ownedDetail(ticket);
+      if (!owned) return;
+      return this.mergeFlow.openPullRequest(ticket, owned, work, ch);
+    }
     // The owner check runs before each phase.
     const detail = await this.ownedDetail(ticket);
     if (!detail) return;
@@ -559,7 +594,7 @@ export class TicketWorkflow {
       const repo = await this.syncClone();
       let name: string;
       try {
-        name = branchName(config.codeHost.git.branchPattern, ticket.id, detail.title);
+        name = branchName(config.codeHost.git.branchPattern, ticket.id, detail.title, config.codeHost.git.slugSeparator);
       } catch (err) {
         throw new PhaseError(excerpt(err instanceof Error ? err.message : String(err)), 'worktree', { blockNow: true });
       }
@@ -743,7 +778,7 @@ export class TicketWorkflow {
     at: { dir: string; branch: string; baseCommit: string },
     prompt: string,
     mustMoveFrom: string | null,
-  ): Promise<{ head: string; removed: string[] }> {
+  ): Promise<{ head: string; removed: string[]; deployNote: string | undefined }> {
     const { config, store, logger } = this.deps;
     await this.codeRunGate(ticket, work, 'shell run');
     const trusted = await this.trustedState(ticket, work, at.branch, `before the ${phase} run`);
@@ -782,7 +817,8 @@ export class TicketWorkflow {
     if (run.error !== null) throw new PhaseError(run.error, phase);
     if (verdict.work.length) throw new PhaseError(`The ${phase} run did not leave usable work: ${verdict.work.join('; ')}.`, phase);
     if (run.data?.unresolved.length) logger.warn('run.unresolved', { ticketId: ticket.id, phase, count: run.data.unresolved.length });
-    return { head: verdict.head, removed };
+    // Untrusted model text on its way to the code host. Each run reports the note for the whole branch, so a run that reports none clears the previous one.
+    return { head: verdict.head, removed, deployNote: deployNoteText(run.data?.deployNote) };
   }
 
   /** Removes untracked, not ignored files from the worktree (see TicketWorktrees.removeUntracked) and logs them. */
@@ -834,8 +870,8 @@ export class TicketWorkflow {
       // Commits left by an interrupted earlier attempt: the prompt says to continue from them.
       const earlier = head === at.baseCommit ? [] : await this.gitStep(() => work.worktrees.log(at.dir, at.baseCommit), 'implement');
       const prompt = implementPrompt(this.workContext(ticket, detail, at.branch, at.baseCommit, earlier));
-      const { head: implementedHead, removed } = await this.shellRun(ticket, 'implement', work, at, prompt, at.baseCommit);
-      state = { ...store.get(ticket.id)!.work, implementedHead, removedUntracked: removed };
+      const { head: implementedHead, removed, deployNote } = await this.shellRun(ticket, 'implement', work, at, prompt, at.baseCommit);
+      state = { ...store.get(ticket.id)!.work, implementedHead, removedUntracked: removed, deployNote };
       store.saveWork(ticket.id, state);
     } else {
       logger.info('implement.reused', { ticketId: ticket.id });
@@ -893,7 +929,7 @@ export class TicketWorkflow {
       const threshold = config.workflow.reviewBlockingSeverity;
       review = { head, findings, tests, clean: !findings.some((f) => isBlocking(f, threshold)) && tests.every((t) => t.passed) };
       // A new review: the previous fix's bookkeeping is done with.
-      state = { ...state, review, fixFrom: undefined, fixedHead: undefined, fixSource: undefined, smokeFixCycle: undefined };
+      state = { ...state, review, fixFrom: undefined, fixedHead: undefined, fixSource: undefined, smokeFixCycle: undefined, ownerChange: undefined };
       store.saveWork(ticket.id, state);
       logger.info('review.finished', { ticketId: ticket.id, head, findings: findings.length, testsPassed: tests.every((t) => t.passed), clean: review.clean });
     }
@@ -917,9 +953,9 @@ export class TicketWorkflow {
 
   /**
    * A clean review moves the ticket to SMOKE_TESTING and enqueues the smoke
-   * phase in the same transaction (M3). No notice: its content moves into
-   * "Smoke passed", so a ticket looping through smoke failures does not mail
-   * the owner after every clean review.
+   * phase in the same transaction. No notice: the review reaches the owner in
+   * Gate 2, so a ticket looping through smoke failures does not mail the
+   * owner after every clean review.
    */
   private async reviewClean(ticket: TicketRow, at: { branch: string }, review: ReviewRecord): Promise<void> {
     const { store, logger } = this.deps;
@@ -951,6 +987,8 @@ export class TicketWorkflow {
     if (!review) throw new PhaseError('No stored review to fix.', 'fix');
     const smoke = state.fixSource === 'smoke' ? state.smoke : undefined;
     if (state.fixSource === 'smoke' && !smoke) throw new PhaseError('No stored smoke result to fix.', 'fix');
+    const owner = state.fixSource === 'owner' ? state.ownerChange : undefined;
+    if (state.fixSource === 'owner' && !owner) throw new PhaseError('No stored change request to apply.', 'fix');
     if (!state.fixedHead) {
       // Where this fix starts, recorded once: a replay of an interrupted fix compares against the same commit.
       const fixFrom = state.fixFrom ?? (await this.gitStep(() => work.worktrees.head(at.dir), 'fix'));
@@ -963,13 +1001,14 @@ export class TicketWorkflow {
       const threshold = config.workflow.reviewBlockingSeverity;
       const findings = review.findings.filter((f) => isBlocking(f, threshold));
       // Only failing tests to fix: a run that changes nothing is accepted (an environmental failure).
-      const mayStay = !smoke && findings.length === 0;
+      const mayStay = !smoke && !owner && findings.length === 0;
       const prompt = fixPrompt({
         ...this.workContext(ticket, detail, at.branch, at.baseCommit, []),
         round: ticket.reviewRounds,
         findings,
         failingTests: review.tests.filter((t) => !t.passed),
         fixCommits,
+        ...(owner ? { owner } : {}),
         ...(smoke
           ? {
               smoke: {
@@ -980,9 +1019,9 @@ export class TicketWorkflow {
             }
           : {}),
       });
-      const { head: fixedHead, removed } = await this.shellRun(ticket, 'fix', work, at, prompt, mayStay ? null : fixFrom);
+      const { head: fixedHead, removed, deployNote } = await this.shellRun(ticket, 'fix', work, at, prompt, mayStay ? null : fixFrom);
       if (fixedHead === fixFrom) logger.info('fix.no-change', { ticketId: ticket.id, round: ticket.reviewRounds });
-      state = { ...store.get(ticket.id)!.work, fixedHead, removedUntracked: removed };
+      state = { ...store.get(ticket.id)!.work, fixedHead, removedUntracked: removed, deployNote };
       store.saveWork(ticket.id, state);
     } else {
       logger.info('fix.reused', { ticketId: ticket.id });
@@ -1014,10 +1053,35 @@ export class TicketWorkflow {
   }
 
   /**
+   * Startup (M4): tickets M3 parked in SMOKE_PASSED move to OPENING_PR and
+   * get a pr event; M3 already wrote their Finish Date and metrics, so they
+   * are marked `finishDateWritten` and keep their completion time (no second
+   * Finish Date at RESOLVED). Tickets waiting in OPENING_PR without a pending
+   * event (a build without the code host) get one too. Returns how many.
+   */
+  resumeParked(): number {
+    const { store, inbox, logger } = this.deps;
+    let n = 0;
+    for (const t of store.list()) {
+      if ((t.state !== 'SMOKE_PASSED' && t.state !== 'OPENING_PR') || inbox.hasPendingPhase(t.id)) continue;
+      transaction(this.deps.db, () => {
+        if (t.state === 'SMOKE_PASSED') {
+          mustHold(store.setState(t.id, 'OPENING_PR', 'SMOKE_PASSED'), 'Resume');
+          if (t.work.completedAt) store.saveWork(t.id, { ...t.work, finishDateWritten: true });
+        }
+        this.enqueuePhase(t.id, 'pr');
+      });
+      logger.info('ticket.pr-resumed', { ticketId: t.id, from: t.state });
+      n++;
+    }
+    return n;
+  }
+
+  /**
    * SMOKE_TESTING: the app is started from the worktree, one `claude -p
    * --chrome` run checks the acceptance criteria, the app is stopped, and the
-   * orchestrator decides: passed → SMOKE_PASSED and a notice; failed →
-   * FIXING (bounded by maxFixCycles, then BLOCKED smoke-limit). A verdict is
+   * orchestrator decides: passed → OPENING_PR (no notice; see smokePassed);
+   * failed → FIXING (bounded by maxFixCycles, then BLOCKED smoke-limit). A verdict is
    * stored with its HEAD and reused by a replay.
    */
   private async smoke(ticket: TicketRow, detail: WorkItemDetail, work: WorkDeps, payload: PhasePayload): Promise<void> {
@@ -1043,7 +1107,7 @@ export class TicketWorkflow {
     let record = state.smoke?.head === head ? state.smoke : undefined;
     if (record) logger.info('smoke.reused', { ticketId: ticket.id, head, n: record.n, verdict: record.verdict });
     else record = await this.runSmoke(ticket, detail, work, deps, at, head, review);
-    if (record.verdict === 'passed') return this.smokePassed(ticket, detail, work, at, review, record);
+    if (record.verdict === 'passed') return this.smokePassed(ticket, record);
     const fresh = store.get(ticket.id)!;
     if (fresh.state !== 'SMOKE_TESTING') return;
     const failed = record.criteria.filter((c) => c.status === 'fail').map((c) => c.id);
@@ -1315,53 +1379,23 @@ export class TicketWorkflow {
   }
 
   /**
-   * A passed smoke ends M3's work on the ticket, its completion until M4's
-   * Gate 2: the Finish Date is written (the completion time, stored once so a
-   * replay writes the same value), the ticket's metrics are recorded (never
-   * failing the event), the owner is told (criteria with evidence,
-   * screenshots, review, commits), then SMOKE_TESTING → SMOKE_PASSED, where
-   * it waits for M4. Writes and notice first, state last.
+   * A passed smoke (M4): SMOKE_TESTING → OPENING_PR, with the pr phase
+   * enqueued in the same transaction. Nothing is written or sent here: the
+   * smoke result reaches the owner in Gate 2 (M3's separate "Smoke passed"
+   * notice is gone), and the Finish Date and the metrics are recorded at the
+   * RESOLVED point.
    */
-  private async smokePassed(ticket: TicketRow, detail: WorkItemDetail, work: WorkDeps, at: { dir: string; branch: string; baseCommit: string }, review: ReviewRecord, record: SmokeRecord): Promise<void> {
-    const { store, config, logger } = this.deps;
-    let fresh = store.get(ticket.id)!;
+  private async smokePassed(ticket: TicketRow, record: SmokeRecord): Promise<void> {
+    const { store, logger } = this.deps;
+    const fresh = store.get(ticket.id)!;
     if (fresh.state !== 'SMOKE_TESTING') {
       logger.debug('workflow.skip', { ticketId: ticket.id, state: fresh.state, event: 'smoke-passed' });
       return;
     }
-    // The owner check runs before every tracker write; the smoke run may have taken a while.
-    const owned = await this.ownedDetail(fresh);
-    if (!owned) return;
-    let completedAt = fresh.work.completedAt;
-    if (!completedAt) {
-      completedAt = this.now().toISOString();
-      store.saveWork(ticket.id, { ...fresh.work, completedAt });
-      fresh = store.get(ticket.id)!;
-    }
-    try {
-      await this.deps.writer.writeFinishDate(Number(ticket.id), completedAt);
-    } catch (err) {
-      throw new PhaseError(`Could not write the Finish Date: ${excerpt(err instanceof Error ? err.message : String(err))}`, FINISH_DATE_STEP);
-    }
-    await this.recordMetrics(fresh, owned.title, work, at, completedAt);
-    const commits = await this.gitStep(() => work.worktrees.log(at.dir, at.baseCommit), 'smoke');
-    const mail = smokePassedEmail({
-      subjectPrefix: config.mailbox.subjectPrefix,
-      ticket: { id: ticket.id, title: detail.title, url: detail.url },
-      branch: at.branch,
-      base: `${config.codeHost.git.remote}/${config.codeHost.git.baseBranch} @ ${at.baseCommit.slice(0, 12)}`,
-      head: record.head,
-      worktree: at.dir,
-      commits,
-      review,
-      reviewRounds: fresh.reviewRounds,
-      fixCycles: fresh.fixCycles,
-      smoke: record,
-      screenshotsSkipped: record.screenshotsSkipped,
-      sandbox: config.sandbox,
+    transaction(this.deps.db, () => {
+      mustHold(store.setState(ticket.id, 'OPENING_PR', 'SMOKE_TESTING'), 'Smoke');
+      this.enqueuePhase(ticket.id, 'pr');
     });
-    await this.safeNotify('smoke-passed', mail.subject, mail.body, { ticketId: ticket.id });
-    mustHold(store.setState(ticket.id, 'SMOKE_PASSED', 'SMOKE_TESTING'), 'Smoke');
     logger.info('ticket.smoke-passed', { ticketId: ticket.id, head: record.head, n: record.n });
   }
 
@@ -1372,11 +1406,12 @@ export class TicketWorkflow {
    * logged and the workflow goes on; a diff that cannot be read leaves the
    * line counts null.
    */
-  private async recordMetrics(ticket: TicketRow, title: string, work: WorkDeps, at: { dir: string; baseCommit: string }, completedAt: string): Promise<void> {
+  private async recordMetrics(ticket: TicketRow, title: string, work: WorkDeps, at: { dir: string; baseCommit: string } | null, completedAt: string): Promise<void> {
     const { config, logger } = this.deps;
     try {
       let loc: LocStats | null = null;
       try {
+        if (!at) throw new Error('the ticket worktree is not available');
         loc = parseNumstat(await work.worktrees.numstat(at.dir, at.baseCommit), config.stack.testPathPatterns, config.stack.locExcludePatterns);
       } catch (err) {
         logger.warn('metrics.loc-failed', { ticketId: ticket.id, ...errorFields(err) });
@@ -1406,7 +1441,8 @@ export class TicketWorkflow {
    * `block` gate and tells the owner. RETRY on that gate re-enqueues `event`.
    * A failed send does not throw: `pollReplies` sends the gate again. Only a database error propagates.
    */
-  async blockTicket(ticketId: string | null, step: string, event: { kind: string; payload: unknown } | null, reason: string): Promise<void> {
+  /** Blocks the ticket and sends the block gate; returns whether it was blocked (false: unknown, finished or already blocked). */
+  async blockTicket(ticketId: string | null, step: string, event: { kind: string; payload: unknown } | null, reason: string): Promise<boolean> {
     const { store, config, logger } = this.deps;
     const why = excerpt(reason);
     const nonce = this.nonce();
@@ -1428,11 +1464,12 @@ export class TicketWorkflow {
         `<p>The agent gave up on an event (${escapeHtml(step)}).</p><pre>${escapeHtml(why)}</pre>`,
         { ticketId },
       );
-      return;
+      return false;
     }
     logger.error('ticket.blocked', { ticketId: ticket.id, step, reason: why });
     this.blockReasons.set(nonce, { step, reason: why });
     await this.sendBlockGate(store.get(ticket.id)!, nonce);
+    return true;
   }
 
   private async sendBlockGate(ticket: TicketRow, nonce: string): Promise<void> {
@@ -1463,6 +1500,10 @@ export class TicketWorkflow {
       await this.tellOwner(ticket, `The ticket is ${ticket.state}, not blocked, so RETRY was not applied.`);
       return;
     }
+    // Open item 37: a ticket blocked with sandbox-only code-host progress (at a live startup, or blocked earlier in one of
+    // those states and retried live) redoes that progress for real instead of continuing from it.
+    const sandboxOnly = !this.deps.config.sandbox && !!ticket.previousState && CARRYOVER_STATES.has(ticket.previousState) && hasSandboxOnlyProgress(ticket);
+    if (ticket.failedStep === SANDBOX_CARRYOVER_STEP || sandboxOnly) return this.retrySandboxCarryover(ticket, nonce);
     const branchLost = ticket.work.branchLost === true;
     const event = branchLost
       ? { kind: PHASE, payload: { ticketId: ticket.id, phase: 'implement' } satisfies PhasePayload }
@@ -1471,17 +1512,116 @@ export class TicketWorkflow {
       store.consumeGate(nonce, { kind: 'retry' });
       if (ticket.failedStep === REVIEW_LIMIT_STEP) store.resetReviewRounds(ticket.id);
       if (ticket.failedStep === SMOKE_LIMIT_STEP) store.resetFixCycles(ticket.id);
+      if (ticket.failedStep === OWNER_CHANGES_LIMIT_STEP) {
+        // The replayed CHANGES reply is applied even with workflow.maxOwnerChanges = 0; the count starts again.
+        store.resetOwnerChanges(ticket.id);
+        store.saveWork(ticket.id, { ...ticket.work, ownerChangeWaived: true });
+      }
       // The clone may have been tampered with or left mid-write: synced and checked again before the next shell run.
       if (ticket.failedStep && RESYNC_STEPS.has(ticket.failedStep)) store.saveWork(ticket.id, { ...ticket.work, resync: true });
       store.unblock(ticket.id);
       if (branchLost) {
         // The branch went with the old clone: implement again from the current base, on a new branch.
         store.resetWork(ticket.id);
+        // What was pushed stays known: a history that no longer contains it goes to a new remote branch and PR (open item 38).
+        // The modes always stay: without trackerMode a live ticket would read as sandbox-only (hasSandboxOnlyProgress).
+        const w = ticket.work;
+        store.saveWork(ticket.id, {
+          hostMode: w.hostMode,
+          trackerMode: w.trackerMode,
+          ...(w.pushedHead || w.pr || w.supersededPrs?.length
+            ? { pushedHead: w.pushedHead, pr: w.pr, pushBranch: w.pushBranch, branchGeneration: w.branchGeneration, supersededPrs: w.supersededPrs }
+            : {}),
+        });
         store.setState(ticket.id, 'IMPLEMENTING');
       }
       inbox.recordRetry(`${ticket.id}:${nonce}`, event.kind, event.payload);
     });
     logger.info('ticket.retry', { ticketId: ticket.id, step: ticket.failedStep, state: ticket.previousState });
+  }
+
+  /**
+   * Startup in live mode (open item 37, owner decision): a ticket in
+   * SMOKE_PASSED, OPENING_PR, AWAITING_MERGE or MERGING whose progress exists
+   * only in the sandbox (see hasSandboxOnlyProgress) has nothing real on the
+   * tracker or the code host. It is blocked at once (`sandbox-carryover`);
+   * RETRY redoes it for real. Returns how many were blocked.
+   */
+  async blockSandboxCarryover(): Promise<number> {
+    const { store, config } = this.deps;
+    if (config.sandbox) return 0;
+    let n = 0;
+    // A ticket already BLOCKED keeps its block gate: its RETRY takes the same path (retryBlocked).
+    for (const t of store.list()) {
+      if (!CARRYOVER_STATES.has(t.state) || !hasSandboxOnlyProgress(t)) continue;
+      const blocked = await this.blockTicket(
+        t.id,
+        SANDBOX_CARRYOVER_STEP,
+        { kind: PHASE, payload: { ticketId: t.id, phase: 'pr' } satisfies PhasePayload },
+        `#${t.id} was worked in sandbox mode: its Gate 1 tracker writes${t.work.pushedHead ? ', push' : ''}${t.work.pr ? `, pull request #${t.work.pr.number}` : ''}${t.work.merge?.mergeSha ? ' and merge' : ''} existed only in the sandbox, and nothing exists on GitHub. Reply RETRY to redo them for real: the tracker writes of Gate 1 (if they were only recorded), the push of the reviewed and smoke-tested commit, a real pull request and a new Gate 2.`,
+      );
+      if (blocked) n++;
+    }
+    return n;
+  }
+
+  /**
+   * RETRY of `sandbox-carryover`: the sandbox code-host progress (push, PR,
+   * merge, the open merge gate) is dropped, the Gate 1 tracker writes are made
+   * for real if they were only recorded (the original Start Date kept), and
+   * the ticket goes to OPENING_PR with the pr phase enqueued.
+   */
+  private async retrySandboxCarryover(ticket: TicketRow, nonce: string): Promise<void> {
+    const { store, writer, config, logger } = this.deps;
+    if (config.sandbox) {
+      // Redone in sandbox mode it would only be recorded again: the block (and its gate) stays.
+      await this.tellOwner(ticket, 'This ticket waits to be redone for real: restart the agent in live mode ("sandbox": false) first, then reply RETRY.');
+      return;
+    }
+    if (!(await this.ownedDetail(ticket))) return;
+    if (ticket.work.trackerMode !== 'live') {
+      const id = Number(ticket.id);
+      const startDate = store.approvalStart(ticket.id);
+      if (!startDate) throw new PhaseError('No Start Date is recorded for this ticket, so the Gate 1 writes cannot be redone.', SANDBOX_CARRYOVER_STEP, { blockNow: true });
+      // Idempotent writes, before the state change: a replay repeats them.
+      await writer.setState(id, config.workItems.states.active);
+      await writer.writeEstimate(id, analysisSchema.parse(ticket.analysis).estimateHours, startDate);
+    }
+    transaction(this.deps.db, () => {
+      store.consumeGate(nonce, { kind: 'retry' });
+      const merge = store.openGateForTicket(ticket.id, 'merge');
+      if (merge) store.consumeGate(merge.nonce, { kind: 'superseded' });
+      store.unblock(ticket.id);
+      store.saveWork(ticket.id, {
+        ...store.get(ticket.id)!.work,
+        pushedHead: undefined,
+        pr: undefined,
+        pushBranch: undefined,
+        branchGeneration: undefined,
+        supersededPrs: undefined,
+        merge: undefined,
+        completedAt: undefined,
+        finishDateWritten: undefined,
+        hostMode: undefined,
+        trackerMode: 'live',
+        sandboxCarryover: true,
+      });
+      store.setState(ticket.id, 'OPENING_PR');
+      this.enqueuePhase(ticket.id, 'pr');
+    });
+    logger.info('ticket.sandbox-carryover-retried', { ticketId: ticket.id });
+  }
+
+  /** Startup: RESOLVED tickets whose worktree removal failed get another try (best effort). */
+  async sweepResolvedWorktrees(): Promise<number> {
+    const work = this.deps.work;
+    if (!work) return 0;
+    try {
+      return await this.mergeFlow.sweepResolvedWorktrees(work);
+    } catch (err) {
+      this.deps.logger.warn('worktree.sweep-failed', errorFields(err));
+      return 0;
+    }
   }
 
   // ------------------------------------------------------------ the gate
