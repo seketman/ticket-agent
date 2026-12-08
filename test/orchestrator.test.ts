@@ -242,7 +242,7 @@ describe('agent command and git environment', () => {
 
   it('git never prompts, through the terminal or a credential manager', async () => {
     const { gitEnvironment } = await import('../src/orchestrator.js');
-    expect(gitEnvironment({ PATH: '/bin' })).toEqual({ PATH: '/bin', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' });
+    expect(gitEnvironment({ PATH: '/bin' })).toEqual({ PATH: '/bin', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_CONFIG_NOSYSTEM: '1' });
   });
 });
 

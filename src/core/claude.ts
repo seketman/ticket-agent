@@ -68,6 +68,14 @@ export interface ClaudeRunRequest {
   resumeSessionId?: string;
   model?: string;
   timeoutMs: number;
+  /**
+   * Allows the `Bash` tool (implement and fix only). Such a run needs the
+   * guard (see `runClaude`), and its isolation does not rest on the guard
+   * alone: see the design's Security and permissions.
+   */
+  allowShell?: boolean;
+  /** The ticket branch the run works on: the guard denies switching away from it. */
+  branch?: string;
 }
 
 export interface ClaudeRunResult {
@@ -96,7 +104,10 @@ export interface ClaudeRunResult {
 export const OUTPUT_TAIL_CHARS = 2000;
 
 /** Tools a run may never use, whatever the phase allows: they could read protected files or leave the machine. */
-export const ALWAYS_DISALLOWED = ['Bash', 'PowerShell', 'WebFetch', 'WebSearch'];
+export const ALWAYS_DISALLOWED = ['PowerShell', 'WebFetch', 'WebSearch'];
+
+/** The shell tool: disallowed in every run except those with `allowShell` (implement and fix). */
+export const SHELL_TOOL = 'Bash';
 
 /**
  * File tools whose allow rules are always scoped to the run's working
@@ -171,15 +182,27 @@ export function assertCwdIsolated(cwd: string, paths: ProtectedPaths, platform: 
 }
 
 /** The full argument list for one `claude -p` run. The prompt goes through stdin, never argv. */
-export function buildClaudeArgs(req: ClaudeRunRequest, paths: ProtectedPaths, platform: NodeJS.Platform = process.platform): string[] {
-  const disallowed = [...new Set([...ALWAYS_DISALLOWED, ...req.disallowedTools])];
+export function buildClaudeArgs(
+  req: ClaudeRunRequest,
+  paths: ProtectedPaths,
+  platform: NodeJS.Platform = process.platform,
+  guardCommand?: string,
+): string[] {
+  const disallowed = [...new Set([...ALWAYS_DISALLOWED, ...(req.allowShell ? [] : [SHELL_TOOL]), ...req.disallowedTools])];
   // A specifier never sneaks past the disallow list: "Bash(ls)" is dropped with "Bash".
   const allowed = scopedAllowRules(
     req.allowedTools.filter((t) => !disallowed.includes(t.replace(/\(.*$/s, ''))),
     req.cwd,
     platform,
   );
-  const settings = { permissions: { deny: denyRules(paths, platform) } };
+  const settings: Record<string, unknown> = {
+    permissions: { deny: denyRules(paths, platform) },
+    // Commits in the project repo carry no AI attribution trailer (Claude Code adds one by default).
+    attribution: { commit: '', pr: '' },
+    includeCoAuthoredBy: false,
+  };
+  // The guard hook runs before every tool call (matcher "*"); --setting-sources "" loads no other hooks.
+  if (guardCommand) settings.hooks = { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: guardCommand, timeout: GUARD_TIMEOUT_SECONDS }] }] };
   const args = [
     '-p',
     '--output-format',
@@ -216,10 +239,139 @@ export function assertRulePath(p: string): void {
   if (/[*?[\]{}]/.test(p)) throw new Error(`Refusing to run the model in "${p}": glob characters (* ? [ ] { }) change what a permission rule matches.`);
 }
 
+/** Seconds Claude Code waits for the guard hook. The hook is fast; a hook that times out does not block, so keep it short. */
+export const GUARD_TIMEOUT_SECONDS = 30;
+
+/** Environment variable that carries the guard's configuration (JSON) to the hook; see hooks/lib/guard.mjs. */
+export const GUARD_ENV = 'TICKET_AGENT_GUARD';
+
+/** The PreToolUse guard of a model run (hooks/pretooluse-guard.mjs). */
+export interface RunGuard {
+  /** Hook command line, from `guardCommand`. */
+  command: string;
+  /** Base environment of the model's process, from `modelEnvironment`. */
+  env: NodeJS.ProcessEnv;
+  /** Branches a shell run may never switch to (base and protected branches). */
+  branches: string[];
+  /** The code-host remote: `<remote>/...` refs are never checked out either. */
+  remote?: string;
+  /** Home directory, for `~/` spellings of protected paths. */
+  home?: string;
+}
+
+/**
+ * The hook command line: node and the script, both quoted, with forward
+ * slashes so it means the same in Git Bash and cmd.exe on Windows (Claude Code
+ * runs hook commands through a shell).
+ */
+export function guardCommand(nodePath: string, hookScript: string): string {
+  // Quoted as is, so a character a shell would expand or end the quote on is refused (startup fails).
+  for (const p of [nodePath, hookScript]) {
+    if (/["$`%]/.test(p)) throw new Error(`The path "${p}" contains a character (" $ \` %) the guard hook command cannot quote safely; install node and ticket-agent under a path without them.`);
+  }
+  const q = (p: string) => `"${p.replace(/\\/g, '/')}"`;
+  return `${q(nodePath)} ${q(hookScript)}`;
+}
+
+/** The guard's configuration for one run, as the hook reads it from `GUARD_ENV`. */
+export function guardConfig(req: ClaudeRunRequest, paths: ProtectedPaths, guard: RunGuard, platform: NodeJS.Platform = process.platform): Record<string, unknown> {
+  const credentials = paths.credentials ?? credentialPaths(platform).map((c) => c.path);
+  return {
+    root: realCwd(req.cwd, platform),
+    bash: req.allowShell === true,
+    branch: req.branch ?? null,
+    branches: guard.branches,
+    remote: guard.remote ?? null,
+    protected: [paths.dataRoot, ...(paths.configFile ? [paths.configFile] : []), ...credentials],
+    home: guard.home ?? os.homedir(),
+  };
+}
+
+/** Variables never passed to a model run or to the tests it wrote: code-host, cloud and package-registry credentials. */
+export const SCRUBBED_ENV = [
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'GH_ENTERPRISE_TOKEN',
+  'GITHUB_ENTERPRISE_TOKEN',
+  'GITLAB_TOKEN',
+  'AZURE_DEVOPS_EXT_PAT',
+  'AZURE_DEVOPS_EXT_GITHUB_PAT',
+  'SYSTEM_ACCESSTOKEN',
+  'NPM_TOKEN',
+  'NODE_AUTH_TOKEN',
+  'AWS_ACCESS_KEY_ID',
+  'AWS_SECRET_ACCESS_KEY',
+  'AWS_SESSION_TOKEN',
+  'AZURE_CLIENT_SECRET',
+  'GIT_ASKPASS',
+  'SSH_ASKPASS',
+  'SSH_AUTH_SOCK',
+  'SSH_AGENT_PID',
+  'GIT_SSH',
+  'GIT_SSH_COMMAND',
+  'GIT_CONFIG_PARAMETERS',
+];
+
+/** Names that look like a credential (`*_TOKEN`, `*_PAT`, `*_SECRET`, `*_PASSWORD`, `*_API_KEY`). Claude Code's own variables are kept. */
+const CREDENTIAL_NAME = /(_TOKEN|_PAT|_SECRET|_PASSWORD|_API_KEY|_ACCESS_KEY)$/i;
+const CLAUDE_OWN = /^(CLAUDE|ANTHROPIC)_/i;
+
+/**
+ * Environment of a model run and of the test commands the orchestrator runs
+ * in a worktree (layer 2 of the push block, design: Shell runs):
+ * no credential variables, git never prompts, and no credential helper at all
+ * (`credential.helper` set to the empty string through GIT_CONFIG_COUNT,
+ * which resets the helper list git collected from system, global and local
+ * config, URL-specific helpers included), and ssh replaced by a program that
+ * does not exist. With the clone's invalid push URL this stops accidental and
+ * plain pushes. It does not stop a hostile model: the environment is the
+ * model's own, so `GIT_CONFIG_COUNT=0` restores the user's credential helper,
+ * and a push to an explicit URL skips the push URL. Only a separate OS user
+ * closes that (design open item 28); until then shell phases are sandbox-only.
+ */
+export function modelEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  const scrubbed = new Set(SCRUBBED_ENV.map((n) => n.toUpperCase()));
+  for (const [key, value] of Object.entries(base)) {
+    const upper = key.toUpperCase();
+    if (scrubbed.has(upper) || /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/.test(upper)) continue;
+    if (CREDENTIAL_NAME.test(upper) && !CLAUDE_OWN.test(upper)) continue;
+    env[key] = value;
+  }
+  return {
+    ...env,
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'never',
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'credential.helper',
+    GIT_CONFIG_VALUE_0: '',
+    GIT_SSH_COMMAND: 'ticket-agent-no-ssh',
+  };
+}
+
+/**
+ * Proves the guard hook runs and denies before a shell phase starts: Claude
+ * Code treats a hook that cannot start (wrong node path, missing script) as a
+ * non-blocking error, which would let every tool call through. Spawns node
+ * directly (never a shell). Throws when the hook does not deny `git push` with
+ * exit 2 or does not allow a harmless command with exit 0.
+ */
+export async function checkGuard(run: ProcessRunner, nodePath: string, hookScript: string, env: NodeJS.ProcessEnv, root: string): Promise<void> {
+  const guardEnv = { ...env, [GUARD_ENV]: JSON.stringify({ root, bash: true, branch: null, branches: [], protected: [], home: os.homedir() }) };
+  const call = (command: string) =>
+    run(nodePath, [hookScript], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }), env: guardEnv, timeoutMs: GUARD_TIMEOUT_SECONDS * 1000 });
+  const denied = await call('git push');
+  if (denied.code !== 2) throw new Error(`The guard hook did not deny "git push" (exit ${denied.code}): ${denied.stderr.slice(-300)}`);
+  const allowed = await call('git status');
+  if (allowed.code !== 0) throw new Error(`The guard hook did not allow "git status" (exit ${allowed.code}): ${allowed.stderr.slice(-300)}`);
+}
+
 /**
  * Runs one `claude -p` phase and parses its JSON result. The runner must be a
  * scrubbed runner (see `scrubbedRunner`), so `env:` secrets never reach the
- * model's process.
+ * model's process. With `guard`, the PreToolUse guard hook is wired through
+ * `--settings` and the run gets `guard.env` plus the guard's configuration;
+ * a run with `allowShell` is refused without one.
  */
 export async function runClaude(
   run: ProcessRunner,
@@ -227,11 +379,14 @@ export async function runClaude(
   req: ClaudeRunRequest,
   paths: ProtectedPaths,
   platform: NodeJS.Platform = process.platform,
+  guard?: RunGuard,
 ): Promise<ClaudeRunResult> {
   assertCwdIsolated(req.cwd, paths, platform);
   assertRulePath(req.cwd);
-  const args = buildClaudeArgs(req, paths, platform);
-  const res = await run(command, args, { input: req.prompt, cwd: req.cwd, timeoutMs: req.timeoutMs });
+  if (req.allowShell && !guard) throw new Error('Refusing a model run with the Bash tool and no guard hook.');
+  const args = buildClaudeArgs(req, paths, platform, guard?.command);
+  const env = guard ? { ...guard.env, [GUARD_ENV]: JSON.stringify(guardConfig(req, paths, guard, platform)) } : undefined;
+  const res = await run(command, args, { input: req.prompt, cwd: req.cwd, timeoutMs: req.timeoutMs, ...(env ? { env } : {}) });
   const stderrTail = res.stderr.slice(-OUTPUT_TAIL_CHARS);
   const timedOut = res.timedOut === true;
   const aborted = res.aborted === true;

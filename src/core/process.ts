@@ -29,6 +29,8 @@ export interface ProcessOptions {
    * shutdown: a phase still running when the drain bound passes is killed.
    */
   signal?: AbortSignal;
+  /** Windows only: pass the arguments as given, unquoted (for `cmd.exe /d /s /c "<line>"`). */
+  windowsVerbatimArguments?: boolean;
 }
 
 /** Runs a program without a shell. Injected everywhere a CLI is called, so tests never spawn. */
@@ -123,6 +125,7 @@ export const runProcessWith = (kill: (pid: number) => void, ...[command, args, o
       detached: posix,
       env: options.env ?? process.env,
       ...(options.cwd ? { cwd: options.cwd } : {}),
+      ...(options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     let stdout = '';
     let stderr = '';

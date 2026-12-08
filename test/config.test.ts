@@ -25,10 +25,10 @@ describe('config validation', () => {
   it('fills agent defaults from the field defaults, whether the section is missing or partial, and keeps it strict', () => {
     const missing = validRawConfig();
     delete missing.agent;
-    expect(parseConfig(missing).agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, loginWarnDays: 3 });
+    expect(parseConfig(missing).agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, implementTimeoutMinutes: 90, loginWarnDays: 3 });
     const partial = validRawConfig();
     partial.agent = { model: 'sonnet' };
-    expect(parseConfig(partial).agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, loginWarnDays: 3, model: 'sonnet' });
+    expect(parseConfig(partial).agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, implementTimeoutMinutes: 90, loginWarnDays: 3, model: 'sonnet' });
     const typo = validRawConfig();
     typo.agent = { comand: 'claude' };
     expect(() => parseConfig(typo)).toThrow(/comand/);
@@ -209,5 +209,46 @@ describe('heartbeat config', () => {
     expect(problems.some((p) => p.startsWith('heartbeat.auth.secretRef:'))).toBe(true);
     expect(problems.some((p) => p.startsWith('heartbeat.auth.expiresAt:'))).toBe(true);
     expect(problems.some((p) => p.startsWith('heartbeat') && /baseUrl|unrecognized/i.test(p))).toBe(true);
+  });
+});
+
+describe('M2 config', () => {
+  const problems = (raw: unknown) => {
+    try {
+      parseConfig(raw);
+      return [];
+    } catch (err) {
+      return (err as ConfigError).problems;
+    }
+  };
+
+  it('defaults the review threshold and the test timeout', () => {
+    const c = parseConfig(validRawConfig());
+    expect(c.workflow.reviewBlockingSeverity).toBe('major');
+    expect(c.workflow.testTimeoutMinutes).toBe(20);
+    expect(c.agent.implementTimeoutMinutes).toBe(90);
+  });
+
+  it('checks the branch pattern: {id} required, safe characters, never a protected or base branch', () => {
+    const withPattern = (p: string) => {
+      const raw = validRawConfig();
+      raw.codeHost.git.branchPattern = p;
+      return problems(raw);
+    };
+    expect(withPattern('reqs/{id}_{slug}')).toEqual([]);
+    expect(withPattern('reqs/{slug}')).toEqual([expect.stringMatching(/branchPattern: must contain \{id\}/)]);
+    expect(withPattern('reqs/{id} {slug}')).toEqual([expect.stringMatching(/branchPattern: only letters/)]);
+    expect(withPattern('../{id}')).toEqual([expect.stringMatching(/branchPattern: only letters/)]);
+  });
+
+  it('rejects placeholders in stack.summary and stack.testCommands, and an unknown severity', () => {
+    const raw = validRawConfig();
+    raw.stack = { summary: '<backend> + <frontend>', testCommands: ['<test command>'] };
+    raw.workflow.reviewBlockingSeverity = 'critical';
+    expect(problems(raw)).toEqual([
+      expect.stringMatching(/^stack\.summary: still a placeholder/),
+      expect.stringMatching(/^stack\.testCommands: still contains placeholders/),
+      expect.stringMatching(/^workflow\.reviewBlockingSeverity:/),
+    ]);
   });
 });

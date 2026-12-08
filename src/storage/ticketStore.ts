@@ -33,7 +33,78 @@ export interface TicketRow {
   sessionId: string | null;
   analysis: unknown;
   detail: unknown;
+  /** The ticket branch in the agent's clone, once the worktree was created. */
+  branch: string | null;
+  /** The base commit the branch was created from. */
+  baseCommit: string | null;
+  /** Phase bookkeeping for replays (implement, review, fix). */
+  work: WorkState;
+  /** Review rounds that returned findings since the last reset. */
+  reviewRounds: number;
   updatedAt: string;
+}
+
+/** One test command run by the orchestrator in the worktree. */
+export interface TestRun {
+  command: string;
+  exitCode: number | null;
+  passed: boolean;
+  timedOut: boolean;
+  durationMs: number;
+  /** Tail of stdout+stderr, redacted. */
+  output: string;
+}
+
+export interface ReviewFinding {
+  severity: 'blocker' | 'major' | 'minor' | 'nit';
+  file: string;
+  line: number | null;
+  summary: string;
+}
+
+/** A finished review of one commit. */
+export interface ReviewRecord {
+  /** HEAD of the ticket branch the review looked at. */
+  head: string;
+  findings: ReviewFinding[];
+  tests: TestRun[];
+  /** No finding at or above the threshold, and every test command passed. */
+  clean: boolean;
+}
+
+/**
+ * What the M2 phases recorded, so a replay continues instead of paying for a
+ * run again: the verified result of implement, the review of the current
+ * HEAD, and where the running fix started.
+ */
+export interface WorkState {
+  /** HEAD after a verified implement run. */
+  implementedHead?: string;
+  /** The latest review. Reused when HEAD has not moved. */
+  review?: ReviewRecord;
+  /** HEAD when the current fix started; the fix must add commits on top. */
+  fixFrom?: string;
+  /** HEAD after a verified fix run, until the review that follows it. */
+  fixedHead?: string;
+  /** Set by RETRY of an isolation, guard, shell-isolation or orphan block: the next shell phase re-syncs the clone first. */
+  resync?: boolean;
+  /** Untracked files (not ignored) the last implement or fix run left, removed before the tests and the review. */
+  removedUntracked?: string[];
+  /** Set when the ticket's branch no longer exists in the clone (re-created): RETRY starts the implementation again. */
+  branchLost?: boolean;
+}
+
+/**
+ * The trusted state of the agent's clone: taken after a sync and after every
+ * verified run, compared before every shell run and around the test commands.
+ */
+export interface CloneTrust {
+  /** Every ref and its sha. */
+  refs: Record<string, string>;
+  /** HEAD of the clone's own checkout. */
+  cloneHead: string;
+  /** The whole `git config --local --list`, sorted. */
+  config: string[];
 }
 
 export type Gate = 'estimate' | 'merge' | 'block';
@@ -71,6 +142,10 @@ interface RawTicket {
   session_id: string | null;
   analysis: string | null;
   detail: string | null;
+  branch: string | null;
+  base_commit: string | null;
+  work: string | null;
+  review_rounds: number;
   updated_at: string;
 }
 
@@ -171,6 +246,55 @@ export class TicketStore {
       .run(sessionId, JSON.stringify(analysis), this.now().toISOString(), id);
   }
 
+  /**
+   * Records the ticket branch and its base commit, once: a replay keeps the
+   * first values (the branch already exists at that base). Returns the values in force.
+   */
+  setWorkBase(id: string, branch: string, baseCommit: string): { branch: string; baseCommit: string } {
+    this.db
+      .prepare('UPDATE tickets SET branch = COALESCE(branch, ?), base_commit = COALESCE(base_commit, ?), updated_at = ? WHERE id = ?')
+      .run(branch, baseCommit, this.now().toISOString(), id);
+    const row = this.get(id);
+    return { branch: row?.branch ?? branch, baseCommit: row?.baseCommit ?? baseCommit };
+  }
+
+  saveWork(id: string, work: WorkState): void {
+    this.db.prepare('UPDATE tickets SET work = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(work), this.now().toISOString(), id);
+  }
+
+  /** Counts a review round that returned findings; returns the new count. */
+  addReviewRound(id: string): number {
+    this.db.prepare('UPDATE tickets SET review_rounds = review_rounds + 1, updated_at = ? WHERE id = ?').run(this.now().toISOString(), id);
+    return this.get(id)?.reviewRounds ?? 0;
+  }
+
+  /** A RETRY after the review limit gives the ticket a fresh budget of rounds. */
+  /** The trusted clone state, or null before the first one is taken. */
+  trustedClone(): CloneTrust | null {
+    const row = this.db.prepare('SELECT snapshot FROM clone_trust WHERE id = 1').get() as { snapshot: string } | undefined;
+    return row ? (JSON.parse(row.snapshot) as CloneTrust) : null;
+  }
+
+  /** Forgets the trusted clone state: the next sync takes a new baseline. */
+  clearTrustedClone(): void {
+    this.db.prepare('DELETE FROM clone_trust').run();
+  }
+
+  /** Forgets the ticket's branch, base and work state: the implementation starts again from the current base. */
+  resetWork(id: string): void {
+    this.db.prepare('UPDATE tickets SET branch = NULL, base_commit = NULL, work = NULL, review_rounds = 0, updated_at = ? WHERE id = ?').run(this.now().toISOString(), id);
+  }
+
+  setTrustedClone(trust: CloneTrust): void {
+    this.db
+      .prepare('INSERT INTO clone_trust (id, snapshot, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET snapshot = excluded.snapshot, updated_at = excluded.updated_at')
+      .run(JSON.stringify(trust), this.now().toISOString());
+  }
+
+  resetReviewRounds(id: string): void {
+    this.db.prepare('UPDATE tickets SET review_rounds = 0, updated_at = ? WHERE id = ?').run(this.now().toISOString(), id);
+  }
+
   saveDetail(id: string, title: string, detail: unknown): void {
     this.db
       .prepare('UPDATE tickets SET title = ?, detail = ?, updated_at = ? WHERE id = ?')
@@ -244,6 +368,16 @@ export class TicketStore {
       .prepare("SELECT COUNT(*) AS n FROM approvals WHERE ticket_id = ? AND gate = 'estimate' AND json_extract(reply, '$.kind') = 'answers'")
       .get(ticketId) as { n: number };
     return Number(row.n);
+  }
+
+  /** The owner's free-text answers at Gate 1, oldest first (replies recorded before M2 kept no text). */
+  answers(ticketId: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT json_extract(reply, '$.text') AS text FROM approvals WHERE ticket_id = ? AND gate = 'estimate' AND json_extract(reply, '$.kind') = 'answers' ORDER BY id",
+      )
+      .all(ticketId) as Array<{ text: string | null }>;
+    return rows.map((r) => r.text).filter((t): t is string => typeof t === 'string' && t.length > 0);
   }
 
   /** Consumes a gate's nonce. False when it was already consumed: each nonce is answered once. */
@@ -329,6 +463,10 @@ function toTicket(r: RawTicket): TicketRow {
     sessionId: r.session_id,
     analysis: parse(r.analysis),
     detail: parse(r.detail),
+    branch: r.branch ?? null,
+    baseCommit: r.base_commit ?? null,
+    work: (parse(r.work ?? null) as WorkState | null) ?? {},
+    reviewRounds: Number(r.review_rounds ?? 0),
     updatedAt: r.updated_at,
   };
 }

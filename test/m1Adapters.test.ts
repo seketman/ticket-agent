@@ -175,7 +175,7 @@ describe('M1 config', () => {
     delete raw.workflow.maxAnswerRounds;
     const config = parseConfig(raw);
     expect(config.mailbox.adapter).toBe('local');
-    expect(config.agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, loginWarnDays: 3 });
+    expect(config.agent).toEqual({ command: 'claude', runTimeoutMinutes: 30, implementTimeoutMinutes: 90, loginWarnDays: 3 });
     expect(config.workflow.maxAnswerRounds).toBe(3);
   });
 

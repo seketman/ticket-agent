@@ -34,6 +34,8 @@ const REQUIRED_REAL_VALUES: ReadonlyArray<readonly string[]> = [
   ['codeHost', 'clone', 'url'],
   ['codeHost', 'clone', 'reference'],
   ['codeHost', 'git', 'remote'],
+  // Read by the analyze, implement and review prompts.
+  ['stack', 'summary'],
 ];
 
 /** Checked only while `heartbeat.enabled` is true: a disabled heartbeat may keep its placeholders. */
@@ -68,6 +70,10 @@ export function findPlaceholders(raw: unknown): string[] {
   const remotes = getPath(raw, ['codeHost', 'git', 'protectedRemotes']);
   if (Array.isArray(remotes) && remotes.some((r) => typeof r === 'string' && PLACEHOLDER.test(r))) {
     problems.push('codeHost.git.protectedRemotes: still contains placeholders; list the real remote names in config.local.json');
+  }
+  const tests = getPath(raw, ['stack', 'testCommands']);
+  if (Array.isArray(tests) && tests.some((t) => typeof t === 'string' && PLACEHOLDER.test(t))) {
+    problems.push('stack.testCommands: still contains placeholders; list the real commands (or none) in config.local.json');
   }
   const terms = getPath(raw, ['forbiddenTerms']);
   if (Array.isArray(terms) && terms.some((t) => typeof t === 'string' && PLACEHOLDER.test(t))) {

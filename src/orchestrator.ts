@@ -1,7 +1,8 @@
 import type { EventEmitter } from 'node:events';
 import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
-import { platform } from 'node:os';
+import { homedir, platform } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Config } from './config/schema.js';
 import { AzureDevOpsHttp, type FetchFn } from './adapters/azure-devops/http.js';
 import { AzureDevOpsWorkItemDetailReader } from './adapters/azure-devops/workItemDetails.js';
@@ -9,11 +10,14 @@ import { AzureDevOpsWorkItemReader } from './adapters/azure-devops/workItemReade
 import { AzureDevOpsWorkItemWriter } from './adapters/azure-devops/workItemWriter.js';
 import { LocalMailbox, localMailboxPaths } from './adapters/local/mailbox.js';
 import { SandboxWorkItemWriter } from './adapters/sandbox/workItemWriter.js';
-import { runClaude, type ProtectedPaths } from './core/claude.js';
+import { checkGuard, guardCommand, modelEnvironment, runClaude, type ProtectedPaths, type RunGuard } from './core/claude.js';
 import { AgentClone } from './adapters/git/agentClone.js';
+import { TicketWorktrees } from './adapters/git/worktrees.js';
+import { runTestCommands } from './core/testRunner.js';
 import { assertNoApiKey, ClaudeAuthMonitor, type ClaudeAuthStatus } from './core/claudeAuth.js';
 import { Worker } from './core/worker.js';
-import { type PreparedRepo, TicketWorkflow } from './core/workflow.js';
+import { type PreparedRepo, SHELL_NEEDS_SANDBOX, TicketWorkflow } from './core/workflow.js';
+import { MINUTE_MS } from './core/time.js';
 import type { RunWindow } from './core/runWindow.js';
 import { GhIdentity } from './adapters/github/ghIdentity.js';
 import { GitHubStatusPublisher } from './adapters/github/statusPublisher.js';
@@ -215,9 +219,13 @@ export function abortableRunner(run: ProcessRunner, signal: AbortSignal): Proces
   return (command, args, options = {}) => run(command, args, { ...options, signal });
 }
 
+/** The PreToolUse guard hook shipped with this package (hooks/pretooluse-guard.mjs), from src/ and from dist/ alike. */
+export const GUARD_HOOK_SCRIPT = fileURLToPath(new URL('../hooks/pretooluse-guard.mjs', import.meta.url));
+
 /** Environment for git: no secrets, and never an interactive prompt (terminal or credential manager). */
 export function gitEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return { ...base, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+  // GIT_CONFIG_NOSYSTEM: the system-wide gitconfig (writable by an admin, not by the agent) adds nothing to the orchestrator's git.
+  return { ...base, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_CONFIG_NOSYSTEM: '1' };
 }
 
 export interface BuildWorkerInput {
@@ -276,6 +284,7 @@ export function buildWorker({
     throw new StartupError(`codeHost.clone.reference "${cloneCfg.reference}" is not a directory.`);
   }
   assertAgentCommand(config.agent.command);
+  if (!existsSync(GUARD_HOOK_SCRIPT)) throw new StartupError(`The guard hook "${GUARD_HOOK_SCRIPT}" is missing; reinstall the agent.`);
   // Every child (model run, git, auth status) is killed if shutdown outlives the worker's drain bound.
   const shutdown = new AbortController();
   const baseRun = abortableRunner(deps.run ?? runProcess, shutdown.signal);
@@ -291,9 +300,29 @@ export function buildWorker({
       remote,
       baseBranch,
       ...(cloneCfg.reference ? { reference: cloneCfg.reference } : {}),
+      // A new clone has none of the old refs: a new trusted baseline, taken at the end of this sync.
+      onCreated: () => {
+        store.clearTrustedClone();
+        logger.warn('clone.trust-reset', { dir: paths.clone });
+      },
     },
     logger,
   );
+  const worktrees = new TicketWorktrees(
+    (command, args, options = {}) => baseRun(command, args, { ...options, env: gitEnv }),
+    { cloneDir: paths.clone, worktreesDir: paths.worktrees, workspaceRoot: paths.workspace, remote },
+    logger,
+  );
+  // Layer 2 of the push block: model runs and the tests they wrote get no credentials and no credential helper.
+  const modelEnv = modelEnvironment(childEnv(secretRefs(config)));
+  const guard: RunGuard = {
+    // The node running the orchestrator runs the hook: no PATH lookup.
+    command: guardCommand(process.execPath, GUARD_HOOK_SCRIPT),
+    env: modelEnv,
+    branches: [baseBranch, ...config.codeHost.git.protectedBranches],
+    remote,
+    home: homedir(),
+  };
   const workflow = new TicketWorkflow({
     config,
     db,
@@ -303,8 +332,13 @@ export function buildWorker({
     writer,
     mailbox,
     notifier: mailbox,
-    runModel: (req) => runClaude(run, config.agent.command, req, protectedPaths),
+    runModel: (req) => runClaude(run, config.agent.command, req, protectedPaths, platform(), guard),
     prepareRepo: async (): Promise<PreparedRepo> => ({ cwd: paths.clone, base: `${remote}/${baseBranch}`, commit: await clone.syncToBase() }),
+    work: {
+      worktrees,
+      runTests: (cwd) => runTestCommands(baseRun, config.stack.testCommands, { cwd, env: modelEnv, timeoutMs: config.workflow.testTimeoutMinutes * MINUTE_MS }),
+      checkGuard: () => checkGuard(baseRun, process.execPath, GUARD_HOOK_SCRIPT, modelEnv, paths.workspace),
+    },
     runLog: (ticketId, record) => {
       mkdirSync(paths.logs, { recursive: true });
       appendFileSync(path.join(paths.logs, `${ticketId.replace(/[^0-9A-Za-z_-]/g, '_')}.jsonl`), JSON.stringify({ ts: new Date().toISOString(), ...record }) + '\n');
@@ -345,6 +379,8 @@ export function buildWorker({
       return null;
     }
   };
+  // Shell phases are refused in live mode until open item 28 (see SHELL_NEEDS_SANDBOX); said once at startup.
+  if (!config.sandbox) logger.warn('workflow.shell-phases-disabled', { reason: SHELL_NEEDS_SANDBOX });
   logger.info('workflow.ready', { sandbox: config.sandbox, mailbox: 'local', base: `${remote}/${baseBranch}` });
   return { worker, mailbox, authMonitor, heartbeat };
 }

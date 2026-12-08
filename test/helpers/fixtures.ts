@@ -22,6 +22,7 @@ export function validRawConfig(): Record<string, any> {
   raw.codeHost.git.remote = 'upstream';
   raw.codeHost.git.protectedRemotes = ['origin'];
   delete raw.codeHost.clone;
+  raw.stack = { summary: 'TypeScript service', testCommands: ['npm test'] };
   // M0 behavior by default (poll only); workflow tests switch to the local mailbox.
   raw.mailbox = { adapter: 'graph', tenantId: '<tenant>', appId: '<app>', subjectPrefix: '[Ticket Agent]', auth: { secretRef: 'dpapi:graph' } };
   return raw;

@@ -170,7 +170,7 @@ export interface AppRunner {
 
 // ------------------------------------------------------------------- notifier
 
-export type NotificationKind = 'startup' | 'error' | 'blocked' | 'auth-expiry' | 'digest' | 'reassigned' | 'overlap';
+export type NotificationKind = 'startup' | 'error' | 'blocked' | 'auth-expiry' | 'digest' | 'reassigned' | 'overlap' | 'review-clean';
 
 export interface Notifier {
   notify(kind: NotificationKind, subject: string, body: string): Promise<void>;

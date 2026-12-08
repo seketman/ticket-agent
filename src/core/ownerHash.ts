@@ -16,6 +16,8 @@ export interface DataPaths {
   workspace: string;
   /** The agent's own clone of the project repo. */
   clone: string;
+  /** One git worktree per ticket, made from the agent's clone. */
+  worktrees: string;
 }
 
 export function dataPaths(baseDir: string, ownerEmail: string): DataPaths {
@@ -25,6 +27,7 @@ export function dataPaths(baseDir: string, ownerEmail: string): DataPaths {
   return {
     workspace,
     clone: path.join(workspace, 'clone'),
+    worktrees: path.join(workspace, 'worktrees'),
     root,
     stateDb: path.join(root, 'state.db'),
     logs: path.join(root, 'logs'),

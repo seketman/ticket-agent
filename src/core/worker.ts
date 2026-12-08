@@ -334,7 +334,9 @@ export class Worker {
       try {
         const syncFailed = step === SYNC_REPO_STEP;
         if (syncFailed && (await this.onRepoUnavailable(event, message))) return;
-        if (event.attempts >= inbox.maxAttempts) {
+        // A failure that retrying cannot help (e.g. a shell run reached outside its worktree) blocks at once.
+        const blockNow = (err as { blockNow?: unknown }).blockNow === true;
+        if (event.attempts >= inbox.maxAttempts || blockNow) {
           // Last attempt: block the ticket behind a RETRY gate, instead of dead-lettering silently.
           await workflow.blockTicket(ticketId, typeof step === 'string' ? step : event.kind, { kind: event.kind, payload: event.payload }, message);
           inbox.complete(event);

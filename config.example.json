@@ -44,7 +44,7 @@
     "adapter": "local",
     "subjectPrefix": "[Ticket Agent]"
   },
-  "agent": { "command": "claude", "runTimeoutMinutes": 30, "loginWarnDays": 3 },
+  "agent": { "command": "claude", "runTimeoutMinutes": 30, "implementTimeoutMinutes": 90, "loginWarnDays": 3 },
   "design": { "adapter": "figma-mcp" },
   "app": {
     "workdir": "<path>",
@@ -84,6 +84,8 @@
     "maxFixCycles": 3,
     "maxOwnerChanges": 5,
     "worktreeRetentionDays": 7,
+    "reviewBlockingSeverity": "major",
+    "testTimeoutMinutes": 20,
     "maxTurns": { "analyze": 40, "implement": 120, "review": 40, "smoke": 60, "pr": 20 }
   }
 }

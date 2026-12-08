@@ -24,6 +24,36 @@ export const GIT_TIMEOUTS_MS = {
 export const NO_BACKGROUND_GC = ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false'] as const;
 
 /**
+ * The push URL of the agent's clone: a scheme git has no transport for, so a
+ * a plain `git push <remote>` fails before it reaches the network (layer 2 of
+ * the push block). It stops accidental and plain pushes only: a push to an
+ * explicit URL never reads it (design: Shell runs; M4 pushes that way too).
+ */
+export const NO_PUSH_URL = 'no-push://disabled';
+
+/**
+ * `-c core.hooksPath=<dir that does not exist>` for every git the
+ * orchestrator runs in the clone or a worktree: a model with a shell could
+ * write hooks into the shared `.git/hooks`, and they must never run in the
+ * orchestrator's own git calls (post-checkout, reference-transaction, ...).
+ */
+export function noHooks(workspaceRoot: string): string[] {
+  return ['-c', `core.hooksPath=${path.join(workspaceRoot, '.no-hooks')}`];
+}
+
+/**
+ * Flags for every git the orchestrator runs in the clone or a worktree: no
+ * hooks (`noHooks`) and no fsmonitor program, both of which a model with a
+ * shell could have configured. The runner also sets GIT_CONFIG_NOSYSTEM=1
+ * (see the orchestrator). Other config that runs programs (aliases, diff
+ * drivers, filters) is caught by comparing the clone's whole local config
+ * with its trusted state before every shell run and every sync.
+ */
+export function safeGit(workspaceRoot: string): string[] {
+  return ['-c', 'core.fsmonitor=false', ...noHooks(workspaceRoot)];
+}
+
+/**
  * What git prints when the folder's `.git` is not a usable repository: the
  * only answers that let `ensure` delete a clone as half-made. Anything else
  * (dubious ownership / safe.directory, permissions, locks, other exit-128
@@ -48,6 +78,12 @@ export interface AgentCloneOptions {
   workspaceRoot: string;
   cloneTimeoutMs?: number;
   fetchTimeoutMs?: number;
+  /**
+   * Called right after a clone was created (never cloned before, removed by
+   * hand, or re-cloned because it was half-made): the orchestrator starts a
+   * new trusted baseline (`clone_trust`), since every old ref is gone.
+   */
+  onCreated?: () => void;
 }
 
 /**
@@ -103,13 +139,18 @@ export class AgentClone {
     args.push('--', url, dir);
     await this.git(args, this.opts.cloneTimeoutMs ?? GIT_TIMEOUTS_MS.clone);
     this.logger.info('clone.created', { dir, withReference: !!reference });
+    this.opts.onCreated?.();
   }
 
-  /** Fetches the base branch and checks it out detached. Returns the commit analyzed. */
+  /**
+   * Fetches the base branch and checks it out detached. Returns the commit
+   * analyzed. Also re-applies the push block on every sync (see `blockPush`).
+   */
   async syncToBase(): Promise<string> {
     await this.ensure();
     const { dir, remote, baseBranch } = this.opts;
     this.removeStaleLocks();
+    await this.blockPush();
     await this.git(
       ['-C', dir, ...NO_BACKGROUND_GC, 'fetch', '--prune', remote, `+refs/heads/${baseBranch}:refs/remotes/${remote}/${baseBranch}`],
       this.opts.fetchTimeoutMs ?? GIT_TIMEOUTS_MS.fetch,
@@ -120,6 +161,34 @@ export class AgentClone {
     const sha = (await this.git(['-C', dir, 'rev-parse', 'HEAD'])).stdout.trim();
     this.logger.info('clone.synced', { base: `${remote}/${baseBranch}`, commit: sha });
     return sha;
+  }
+
+  /**
+   * Blocks plain `git push` in the clone and its worktrees (not a push to an
+   * explicit URL; design: Shell runs), idempotently:
+   * the remote's push URL is set to `NO_PUSH_URL` (and read back), any other
+   * remote is removed (the clone has exactly one), and local `url.*` rewrites
+   * (`insteadOf` / `pushInsteadOf`, which could map the push URL back to a real
+   * one) are dropped. Runs on every sync, so a change a model made is undone
+   * before the next phase.
+   */
+  async blockPush(): Promise<void> {
+    const { dir, remote } = this.opts;
+    const remotes = (await this.git(['-C', dir, 'remote'])).stdout.split(/\r?\n/).map((r) => r.trim()).filter(Boolean);
+    for (const other of remotes.filter((r) => r !== remote)) {
+      await this.git(['-C', dir, 'remote', 'remove', other]);
+      this.logger.warn('clone.extra-remote-removed', { remote: other });
+    }
+    const rewrites = await this.probe(['-C', dir, 'config', '--local', '--name-only', '--get-regexp', '^url\\.']);
+    for (const key of new Set(rewrites.code === 0 ? rewrites.stdout.split(/\r?\n/).map((k) => k.trim()).filter(Boolean) : [])) {
+      await this.git(['-C', dir, 'config', '--local', '--unset-all', key]);
+      this.logger.warn('clone.url-rewrite-removed', { key });
+    }
+    await this.git(['-C', dir, 'config', '--local', '--replace-all', `remote.${remote}.pushurl`, NO_PUSH_URL]);
+    const urls = (await this.git(['-C', dir, 'config', '--local', '--get-all', `remote.${remote}.pushurl`])).stdout.split(/\r?\n/).map((u) => u.trim()).filter(Boolean);
+    if (urls.length !== 1 || urls[0] !== NO_PUSH_URL) {
+      throw new Error(`The push block of the agent's clone did not hold: remote.${remote}.pushurl is ${JSON.stringify(urls)}.`);
+    }
   }
 
   /**
@@ -155,7 +224,7 @@ export class AgentClone {
 
   /** Runs a git probe whose exit code is the answer. Throws only when it did not really run (not started, timed out, aborted). */
   private async probe(args: string[]): Promise<ProcessResult> {
-    const res = await this.run('git', args, { timeoutMs: GIT_TIMEOUTS_MS.default });
+    const res = await this.run('git', [...safeGit(this.opts.workspaceRoot), ...args], { timeoutMs: GIT_TIMEOUTS_MS.default });
     this.warnIfKillFailed(args, res);
     if (res.timedOut || res.aborted) {
       throw new Error(`git ${gitStep(args)} ${res.aborted ? 'was aborted' : 'timed out'}; the clone was left as is.${orphanNote(res)}`);
@@ -207,7 +276,8 @@ export class AgentClone {
 
   /** Runs git; a failure becomes an error with a short, redacted stderr excerpt (a URL may carry a token). */
   private async git(args: string[], timeoutMs: number = GIT_TIMEOUTS_MS.default): Promise<ProcessResult> {
-    const res = await this.run('git', args, { timeoutMs });
+    // Every git here gets safeGit: no hooks and no fsmonitor, whatever a model wrote into the clone's config.
+    const res = await this.run('git', [...safeGit(this.opts.workspaceRoot), ...args], { timeoutMs });
     this.warnIfKillFailed(args, res);
     if (res.code !== 0 || res.timedOut || res.aborted) {
       const how = res.aborted ? 'aborted' : res.timedOut ? `timed out after ${Math.round(timeoutMs / MINUTE_MS)} min` : `exit ${res.code}`;

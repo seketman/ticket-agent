@@ -1,5 +1,6 @@
 import { escapeHtml } from './html.js';
 import type { Analysis } from './analyze.js';
+import type { ReviewRecord } from '../storage/ticketStore.js';
 import type { OutgoingMail, TimeRange } from './ports.js';
 import { gateToken, type Keyword } from './replies.js';
 
@@ -94,4 +95,44 @@ export function blockEmail(input: BlockEmailInput): OutgoingMail {
     `<p>Fix the cause, then reply with ${words} on the first line to run the failed step again.</p>`,
   ].join('\n');
   return { subject: blockSubject(input.subjectPrefix, input.ticket.id, input.ticket.title, input.nonce), body };
+}
+
+export interface ReviewCleanInput {
+  subjectPrefix: string;
+  ticket: { id: string; title: string; url: string };
+  branch: string;
+  base: string;
+  /** Where the branch is checked out on the runner. */
+  worktree: string;
+  /** "<sha> <subject>", newest first. */
+  commits: string[];
+  review: ReviewRecord;
+  /** Review rounds that needed a fix before this clean one. */
+  rounds: number;
+  threshold: string;
+  sandbox: boolean;
+}
+
+/** The owner's notice that a ticket reached a clean review (M2's end): branch, commits, review and tests. Not a gate. */
+export function reviewCleanEmail(input: ReviewCleanInput): OutgoingMail {
+  const { review } = input;
+  const minutes = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 1000)} s`);
+  const tests = review.tests.length
+    ? `<ul>${review.tests.map((t) => `<li><code>${escapeHtml(t.command)}</code>: ${t.passed ? 'passed' : t.timedOut ? 'timed out' : `failed (exit ${t.exitCode})`} in ${minutes(t.durationMs)}</li>`).join('')}</ul>`
+    : '<p><em>No test commands are configured.</em></p>';
+  const findings = review.findings.length
+    ? `<ul>${review.findings.map((f) => `<li>[${escapeHtml(f.severity)}] ${escapeHtml(f.file)}${f.line !== null ? `:${f.line}` : ''} — ${escapeHtml(f.summary)}</li>`).join('')}</ul>`
+    : '<p><em>None.</em></p>';
+  const body = [
+    input.sandbox ? '<p><strong>Sandbox mode:</strong> nothing was pushed and no work-item write was sent.</p>' : '',
+    `<p><a href="${escapeHtml(input.ticket.url)}">#${escapeHtml(input.ticket.id)} ${escapeHtml(input.ticket.title)}</a>: the review is clean.</p>`,
+    `<p>Branch <code>${escapeHtml(input.branch)}</code> from ${escapeHtml(input.base)}, in the agent's clone at <code>${escapeHtml(input.worktree)}</code>. Nothing was pushed.</p>`,
+    `<h4>Commits</h4>${input.commits.length ? `<ul>${input.commits.map((c) => `<li><code>${escapeHtml(c)}</code></li>`).join('')}</ul>` : '<p><em>None.</em></p>'}`,
+    `<h4>Review</h4><p>Clean after ${input.rounds} fix round(s); no finding at or above "${escapeHtml(input.threshold)}". Remaining findings:</p>${findings}`,
+    `<h4>Tests</h4>${tests}`,
+    '<p>The smoke test is not built yet (M3): the ticket waits in SMOKE_TESTING.</p>',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  return { subject: `${input.subjectPrefix} #${input.ticket.id} Review clean — ${input.ticket.title}`, body };
 }

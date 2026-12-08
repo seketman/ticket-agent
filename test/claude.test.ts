@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ANALYZE_ALLOWED_TOOLS, analyzeRequest } from '../src/core/analyze.js';
 import {
@@ -6,12 +8,17 @@ import {
   scopedAllowRules,
   assertCwdIsolated,
   buildClaudeArgs,
+  checkGuard,
   credentialPaths,
+  guardCommand,
+  modelEnvironment,
+  SCRUBBED_ENV,
   denyRules,
   parseJsonText,
   runClaude,
 } from '../src/core/claude.js';
-import type { ProcessOptions } from '../src/core/process.js';
+import { type ProcessOptions, runProcess } from '../src/core/process.js';
+import { GUARD_HOOK_SCRIPT } from '../src/orchestrator.js';
 
 const posixPaths = { dataRoot: '/agent/data', configFile: '/agent/config.local.json', credentials: ['/home/dev/.ssh'] };
 const winPaths = { dataRoot: 'C:\\Users\\dev\\agent\\data', configFile: 'C:\\Users\\dev\\agent\\config.local.json' };
@@ -171,5 +178,106 @@ describe('runClaude', () => {
     expect(parseJsonText('{"x":1}')).toEqual({ x: 1 });
     expect(parseJsonText('```json\n{"x":1}\n```\n```json\n{"x":2}\n```')).toEqual({ x: 2 });
     expect(parseJsonText('nothing')).toBeNull();
+  });
+});
+
+describe('M2 shell runs: Bash only when asked, always with the guard', () => {
+  const guard = { command: '"/usr/bin/node" "/agent/hooks/pretooluse-guard.mjs"', env: { PATH: '/usr/bin', HOME: '/home/dev' }, branches: ['develop', 'main'], remote: 'upstream', home: '/home/dev' };
+
+  it('keeps Bash disallowed unless the request allows the shell; the network and PowerShell stay disallowed', () => {
+    const plain = buildClaudeArgs(request({ allowedTools: ['Read', 'Bash'] }), posixPaths, 'linux');
+    expect(argValues(plain, '--disallowedTools')).toContain('Bash');
+    expect(argValues(plain, '--allowedTools')).not.toContain('Bash');
+    const shell = buildClaudeArgs(request({ allowedTools: ['Read', 'Edit', 'Bash'], allowShell: true }), posixPaths, 'linux');
+    expect(argValues(shell, '--allowedTools')).toEqual(['Read(//work/repo/**)', 'Edit(//work/repo/**)', 'Bash']);
+    expect(argValues(shell, '--disallowedTools')).toEqual(['PowerShell', 'WebFetch', 'WebSearch']);
+    // A phase cannot re-enable the network or PowerShell.
+    const sneaky = buildClaudeArgs(request({ allowedTools: ['WebFetch', 'PowerShell'], allowShell: true }), posixPaths, 'linux');
+    expect(argValues(sneaky, '--allowedTools')).toEqual([]);
+  });
+
+  it('wires the guard hook through --settings for every tool, with the deny rules kept', () => {
+    const args = buildClaudeArgs(request(), posixPaths, 'linux', guard.command);
+    const settings = JSON.parse(argValue(args, '--settings'));
+    expect(settings.hooks.PreToolUse).toEqual([{ matcher: '*', hooks: [{ type: 'command', command: guard.command, timeout: 30 }] }]);
+    expect(settings.permissions.deny).toContain('Read(//agent/data/**)');
+    // No AI attribution trailer in the project's commits.
+    expect(settings.attribution).toEqual({ commit: '', pr: '' });
+    expect(settings.includeCoAuthoredBy).toBe(false);
+    expect(JSON.parse(argValue(buildClaudeArgs(request(), posixPaths, 'linux'), '--settings')).hooks).toBeUndefined();
+  });
+
+  it('runClaude refuses a shell run without the guard, and gives a guarded run the model env plus the guard config', async () => {
+    let spawned: ProcessOptions | undefined;
+    const run = async (_c: string, _a: string[], options?: ProcessOptions) => {
+      spawned = options;
+      return { code: 0, stdout: '{}', stderr: '' };
+    };
+    await expect(runClaude(run, 'claude', request({ allowShell: true }), posixPaths, 'linux')).rejects.toThrow(/no guard/);
+    expect(spawned).toBeUndefined();
+    await runClaude(run, 'claude', request({ allowShell: true, branch: 'reqs/1_x' }), posixPaths, 'linux', guard);
+    expect(spawned!.env!.PATH).toBe('/usr/bin');
+    const cfg = JSON.parse(spawned!.env!.TICKET_AGENT_GUARD!);
+    expect(cfg).toEqual({
+      root: '/work/repo',
+      bash: true,
+      branch: 'reqs/1_x',
+      branches: ['develop', 'main'],
+      remote: 'upstream',
+      protected: ['/agent/data', '/agent/config.local.json', '/home/dev/.ssh'],
+      home: '/home/dev',
+    });
+    await runClaude(run, 'claude', request(), posixPaths, 'linux', guard);
+    expect(JSON.parse(spawned!.env!.TICKET_AGENT_GUARD!).bash).toBe(false);
+  });
+
+  it('quotes the hook command with forward slashes, so Git Bash and cmd.exe read it alike', () => {
+    for (const bad of ['C:\\a"b\\node.exe', '/opt/$x/node', '/opt/`x`/node', 'C:\\100%\\node.exe']) {
+      expect(() => guardCommand(bad, '/agent/hooks/pretooluse-guard.mjs')).toThrow(/cannot quote safely/);
+      expect(() => guardCommand('/usr/bin/node', bad)).toThrow(/cannot quote safely/);
+    }
+    expect(guardCommand('C:\\Program Files\\nodejs\\node.exe', 'C:\\agent\\hooks\\pretooluse-guard.mjs')).toBe(
+      '"C:/Program Files/nodejs/node.exe" "C:/agent/hooks/pretooluse-guard.mjs"',
+    );
+  });
+
+  it('modelEnvironment drops credentials and leaves git no helper, no prompt and no ssh', () => {
+    const env = modelEnvironment({
+      PATH: '/usr/bin',
+      HOME: '/home/dev',
+      GH_TOKEN: 'x',
+      GITHUB_TOKEN: 'x',
+      GH_ENTERPRISE_TOKEN: 'x',
+      AZURE_DEVOPS_EXT_PAT: 'x',
+      SSH_AUTH_SOCK: '/tmp/agent.sock',
+      MY_SERVICE_TOKEN: 'x',
+      DB_PASSWORD: 'x',
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'credential.helper',
+      GIT_CONFIG_VALUE_0: 'store',
+      CLAUDE_CODE_OAUTH_TOKEN: 'kept',
+    });
+    expect(env).toEqual({
+      PATH: '/usr/bin',
+      HOME: '/home/dev',
+      CLAUDE_CODE_OAUTH_TOKEN: 'kept',
+      GIT_TERMINAL_PROMPT: '0',
+      GCM_INTERACTIVE: 'never',
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'credential.helper',
+      GIT_CONFIG_VALUE_0: '',
+      GIT_SSH_COMMAND: 'ticket-agent-no-ssh',
+    });
+    expect(SCRUBBED_ENV).toEqual(expect.arrayContaining(['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'AZURE_DEVOPS_EXT_PAT']));
+  });
+
+  it('checkGuard passes with the real hook and fails when the hook would let a push through', async () => {
+    await expect(checkGuard(runProcess, process.execPath, GUARD_HOOK_SCRIPT, { PATH: process.env.PATH }, tmpdir())).resolves.toBeUndefined();
+    const missing = path.join(tmpdir(), 'no-such-hook.mjs');
+    await expect(checkGuard(runProcess, process.execPath, missing, { PATH: process.env.PATH }, tmpdir())).rejects.toThrow(/did not deny "git push"/);
+    const allowsAll = async () => ({ code: 0, stdout: '', stderr: '' });
+    await expect(checkGuard(allowsAll, 'node', 'hook.mjs', {}, '/tmp')).rejects.toThrow(/did not deny/);
+    const deniesAll = async () => ({ code: 2, stdout: '', stderr: 'no' });
+    await expect(checkGuard(deniesAll, 'node', 'hook.mjs', {}, '/tmp')).rejects.toThrow(/did not allow "git status"/);
   });
 });

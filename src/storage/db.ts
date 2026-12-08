@@ -96,6 +96,20 @@ const MIGRATIONS: string[] = [
   ALTER TABLE inbox ADD COLUMN dead_handled_at TEXT;   -- set once a dead letter blocked its ticket and the owner was told
   ALTER TABLE tickets ADD COLUMN failed_event TEXT;    -- JSON {kind, payload}: the event that blocked the ticket, re-enqueued on RETRY
   `,
+  // M2: the ticket's branch and worktree base, and the implement/review/fix bookkeeping.
+  `
+  ALTER TABLE tickets ADD COLUMN branch TEXT;          -- the ticket branch in the agent's clone
+  ALTER TABLE tickets ADD COLUMN base_commit TEXT;     -- the base commit the branch was created from; reviews diff against it
+  ALTER TABLE tickets ADD COLUMN work TEXT;            -- JSON: phase results kept for idempotent replays (see WorkState)
+  `,
+  // M2: the trusted state of the agent's clone (refs, checkout, local config), compared before every shell run.
+  `
+  CREATE TABLE clone_trust (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    snapshot   TEXT NOT NULL,                          -- JSON CloneTrust
+    updated_at TEXT NOT NULL
+  );
+  `,
 ];
 
 export function openDatabase(file: string): DatabaseSync {

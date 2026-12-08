@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, sta
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { AgentClone, NO_BACKGROUND_GC } from '../src/adapters/git/agentClone.js';
+import { AgentClone, NO_BACKGROUND_GC, NO_PUSH_URL, noHooks, safeGit } from '../src/adapters/git/agentClone.js';
 import type { ProcessOptions, ProcessResult } from '../src/core/process.js';
 import { runProcess } from '../src/core/process.js';
 import { silentLogger } from './helpers/fixtures.js';
@@ -109,6 +109,49 @@ describe('agent clone', () => {
     ).toThrow(/inside its workspace/);
   });
 
+  it('blocks pushing on every sync: invalid push URL, no other remote, no URL rewrites; a real push then fails', async () => {
+    const s = setup();
+    const logger = silentLogger();
+    const clone = new AgentClone(runProcess, { dir: s.dir, workspaceRoot: path.join(s.root, 'workspace'), url: s.upstream, remote: 'upstream', baseBranch: 'develop' }, logger);
+    await clone.syncToBase();
+    expect(git(s.dir, 'config', '--get-all', 'remote.upstream.pushurl')).toBe(NO_PUSH_URL);
+    expect(git(s.dir, 'remote', 'get-url', 'upstream')).toBe(s.upstream); // fetching still works
+    // A model with a shell undid it: the next sync puts it back.
+    git(s.dir, 'config', '--replace-all', 'remote.upstream.pushurl', s.upstream);
+    git(s.dir, 'config', '--add', 'remote.upstream.pushurl', s.upstream);
+    git(s.dir, 'remote', 'add', 'sneaky', s.upstream);
+    git(s.dir, 'config', `url.${s.upstream}.pushInsteadOf`, 'no-push://');
+    await clone.syncToBase();
+    expect(git(s.dir, 'config', '--get-all', 'remote.upstream.pushurl')).toBe(NO_PUSH_URL);
+    expect(git(s.dir, 'remote')).toBe('upstream');
+    expect(() => git(s.dir, 'config', '--get-regexp', '^url\\.')).toThrow();
+    expect(logger.lines.map((l) => l.event)).toEqual(expect.arrayContaining(['clone.extra-remote-removed', 'clone.url-rewrite-removed']));
+    // A real push from the clone now fails before reaching the remote.
+    git(s.dir, 'checkout', '-qb', 'reqs/1_x');
+    writeFileSync(path.join(s.dir, 'new.txt'), 'x\n');
+    git(s.dir, 'add', '.');
+    git(s.dir, 'commit', '-qm', 'x');
+    expect(() => git(s.dir, 'push', 'upstream', 'HEAD:develop')).toThrow(/no-push/);
+    expect(git(s.upstream, 'rev-parse', 'develop')).not.toBe(git(s.dir, 'rev-parse', 'HEAD'));
+  });
+
+  it.skipIf(process.platform === 'win32')('never runs hooks planted in the clone during its own git calls', async () => {
+    const s = setup();
+    const clone = new AgentClone(runProcess, { dir: s.dir, workspaceRoot: path.join(s.root, 'workspace'), url: s.upstream, remote: 'upstream', baseBranch: 'develop' }, silentLogger());
+    await clone.syncToBase();
+    const marker = path.join(s.root, 'hook-ran');
+    for (const hook of ['post-checkout', 'reference-transaction']) {
+      writeFileSync(path.join(s.dir, '.git', 'hooks', hook), `#!/bin/sh\ntouch "${marker}"\n`);
+      chmodSync(path.join(s.dir, '.git', 'hooks', hook), 0o755);
+    }
+    git(s.upstream, 'checkout', '-q', 'develop');
+    writeFileSync(path.join(s.upstream, 'd.txt'), 'd\n');
+    git(s.upstream, 'add', '.');
+    git(s.upstream, 'commit', '-qm', 'd');
+    await clone.syncToBase();
+    expect(existsSync(marker)).toBe(false);
+  });
+
   it('removes a stale index.lock in its own clone before checkout', async () => {
     const s = setup();
     const logger = silentLogger();
@@ -196,11 +239,14 @@ describe('agent clone', () => {
       const special = override?.(args);
       if (special) return special;
       if (args.includes('get-url')) return { code: 0, stdout: `${url}\n`, stderr: '' };
+      if (args.includes('--get-all')) return { code: 0, stdout: `${NO_PUSH_URL}\n`, stderr: '' };
+      if (args.includes('--get-regexp')) return { code: 1, stdout: '', stderr: '' };
+      if (args[args.length - 1] === 'remote') return { code: 0, stdout: 'upstream\n', stderr: '' };
       return { code: 0, stdout: 'abc123\n', stderr: '' };
     };
   }
 
-  it('turns off background gc and maintenance on fetch and checkout', async () => {
+  it('turns off background gc and maintenance on fetch and checkout, and hooks and fsmonitor on every git', async () => {
     const s = setup();
     mkdirSync(path.join(s.dir, '.git'), { recursive: true });
     const calls: string[][] = [];
@@ -208,8 +254,9 @@ describe('agent clone', () => {
     expect(await clone.syncToBase()).toBe('abc123');
     for (const step of ['fetch', 'checkout']) {
       const args = calls.find((a) => a.includes(step))!;
-      expect(args.slice(0, args.indexOf(step))).toEqual(['-C', s.dir, ...NO_BACKGROUND_GC]);
+      expect(args.slice(0, args.indexOf(step))).toEqual([...safeGit(path.join(s.root, 'workspace')), '-C', s.dir, ...NO_BACKGROUND_GC]);
     }
+    for (const a of calls) expect(a.slice(0, 4)).toEqual(['-c', 'core.fsmonitor=false', ...noHooks(path.join(s.root, 'workspace'))]);
     expect(NO_BACKGROUND_GC).toEqual(['-c', 'gc.auto=0', '-c', 'maintenance.auto=false']);
     // Errors still name the git step, not the -c option.
     const failing = new AgentClone(

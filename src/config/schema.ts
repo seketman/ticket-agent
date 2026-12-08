@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { BRANCH_PATTERN } from '../adapters/git/worktrees.js';
+import { SEVERITIES } from '../core/workPhases.js';
 
 /**
  * Config schema. Unknown keys fail validation (a typo such as "sandbx" is not
@@ -145,8 +147,10 @@ const agent = z
       .min(1)
       .refine((c) => !/\.(cmd|bat)$/i.test(c), { message: 'a .cmd/.bat shim needs a shell; point to claude.exe instead' })
       .default('claude'),
-    /** Upper bound for one run, in minutes. */
+    /** Upper bound for one run, in minutes (analyze and review). */
     runTimeoutMinutes: z.number().int().min(1).max(240).default(30),
+    /** Upper bound for one implement or fix run, in minutes: they build and run tests. */
+    implementTimeoutMinutes: z.number().int().min(1).max(480).default(90),
     /** Optional model alias or id passed as --model. */
     model: z.string().min(1).optional(),
     /** Warn (log, notice, heartbeat) this many days before the Claude login expires. */
@@ -237,7 +241,12 @@ export const configSchema = z
           protectedBranches: z.array(z.string().min(1)),
           /** Remotes nothing may ever be pushed to, whatever the branch (e.g. a mirror that feeds a pipeline). */
           protectedRemotes: z.array(z.string().min(1)).default([]),
-          branchPattern: z.string().min(1),
+          /** Ticket branch name: `{id}` (required) and `{slug}` (from the title) filled in. */
+          branchPattern: z
+            .string()
+            .min(1)
+            .refine((p) => p.includes('{id}'), { message: 'must contain {id}' })
+            .refine((p) => BRANCH_PATTERN.test(p), { message: 'only letters, digits, "/", "_", ".", "-", {id} and {slug}; no "..", "//", leading "/" or "-", trailing "/" or ".lock"' }),
         })
         .refine((g) => !g.remote || !g.protectedRemotes.includes(g.remote), {
           message: 'codeHost.git.remote must not be one of codeHost.git.protectedRemotes',
@@ -274,11 +283,16 @@ export const configSchema = z
     workflow: z.object({
       /** Gate 1 answer rounds (re-analyses) before the owner must APPROVE or REJECT. */
       maxAnswerRounds: z.number().int().min(1).max(10).default(3),
-      // Reserved for M2+ (still accepted, not yet read): review, fix, owner-change and worktree limits.
+      /** Review rounds with findings (each followed by a fix) before the ticket is blocked behind RETRY. */
       maxReviewRounds: z.number().int().min(1),
+      // Reserved for M3+ (still accepted, not yet read): smoke fix cycles, owner changes, worktree retention.
       maxFixCycles: z.number().int().min(1),
       maxOwnerChanges: z.number().int().min(0),
       worktreeRetentionDays: z.number().int().min(0),
+      /** Findings at or above this severity make a review not clean. */
+      reviewBlockingSeverity: z.enum(SEVERITIES).default('major'),
+      /** Upper bound for each `stack.testCommands` entry run by the review phase, in minutes. */
+      testTimeoutMinutes: z.number().int().min(1).max(240).default(20),
       maxTurns: z.object({
         analyze: z.number().int().min(1),
         implement: z.number().int().min(1),

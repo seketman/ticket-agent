@@ -58,6 +58,10 @@ export const WORK_ITEMS_SOURCE = 'work-items';
 export const NEW_ASSIGNMENT = 'new-assignment';
 export const MAILBOX_SOURCE = 'mailbox';
 export const GATE_REPLY = 'gate-reply';
+/** Source of the events the workflow enqueues itself (the next phase of a ticket); source ids are "<ticket>:<phase>:<nonce>". */
+export const WORKFLOW_SOURCE = 'workflow';
+/** A phase to run for a ticket (implement, review, fix); payload `{ ticketId, phase }`. */
+export const PHASE = 'phase';
 /** Source of events re-enqueued by a RETRY reply; source ids are "<ticket>:<block-gate nonce>", unique per RETRY. */
 export const RETRY_SOURCE = 'retry';
 
@@ -231,6 +235,15 @@ export class Inbox {
    */
   recordRetry(sourceId: string, kind: string, payload: unknown): boolean {
     return this.enqueue({ source: RETRY_SOURCE, sourceId, kind, payload });
+  }
+
+  /**
+   * Enqueues the next phase of a ticket. `sourceId` must be unique per
+   * transition (it carries a nonce). One statement, so callers run it inside
+   * the transaction that moves the ticket.
+   */
+  recordPhase(sourceId: string, payload: unknown): boolean {
+    return this.enqueue({ source: WORKFLOW_SOURCE, sourceId, kind: PHASE, payload });
   }
 
   /** Dead letters whose ticket was not blocked and reported yet. */

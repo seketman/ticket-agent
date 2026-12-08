@@ -1,0 +1,251 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { AgentClone } from '../src/adapters/git/agentClone.js';
+import { BRANCH_PATTERN, branchName, slugify, TicketWorktrees } from '../src/adapters/git/worktrees.js';
+import { runProcess } from '../src/core/process.js';
+import { silentLogger } from './helpers/fixtures.js';
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+export const git = (cwd: string, ...args: string[]) =>
+  execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'init.defaultBranch=main', ...args], { cwd, encoding: 'utf8' }).trim();
+
+/** An upstream with develop, the owner's checkout, the agent's clone synced to develop, and its worktrees. */
+async function setup() {
+  const root = mkdtempSync(path.join(tmpdir(), 'ta-wt-'));
+  dirs.push(root);
+  const upstream = path.join(root, 'upstream');
+  mkdirSync(upstream);
+  git(upstream, 'init', '-q');
+  writeFileSync(path.join(upstream, 'a.txt'), 'base\n');
+  git(upstream, 'add', '.');
+  git(upstream, 'commit', '-qm', 'base');
+  git(upstream, 'branch', 'develop');
+  const owner = path.join(root, 'owner');
+  git(root, 'clone', '-q', '--origin', 'mirror', upstream, owner);
+  const workspace = path.join(root, 'workspace', 'h');
+  const cloneDir = path.join(workspace, 'clone');
+  const clone = new AgentClone(runProcess, { dir: cloneDir, workspaceRoot: workspace, url: upstream, remote: 'upstream', baseBranch: 'develop' }, silentLogger());
+  const base = await clone.syncToBase();
+  const logger = silentLogger();
+  const wt = new TicketWorktrees(runProcess, { cloneDir, worktreesDir: path.join(workspace, 'worktrees'), workspaceRoot: workspace, remote: 'upstream' }, logger);
+  const ownerSnapshot = () =>
+    readdirSync(path.join(owner, '.git'), { recursive: true })
+      .map(String)
+      .sort()
+      .map((f) => `${f}:${statSync(path.join(owner, '.git', f)).mtimeMs}`)
+      .join('\n');
+  return { root, upstream, owner, workspace, cloneDir, clone, base, wt, logger, ownerSnapshot };
+}
+
+const commit = (dir: string, file: string, text = 'x\n') => {
+  writeFileSync(path.join(dir, file), text);
+  git(dir, 'add', file);
+  git(dir, 'commit', '-qm', `add ${file}`);
+};
+
+describe('branch names', () => {
+  it('slugs titles to safe, capped ASCII', () => {
+    expect(slugify('Añadir filtro de búsqueda — "Grid" (v2)!')).toBe('anadir-filtro-de-busqueda-grid-v2');
+    expect(slugify('x'.repeat(60))).toHaveLength(40);
+    expect(slugify('word '.repeat(20))).not.toMatch(/-$/);
+    expect(slugify('¿?!')).toBe('ticket');
+    expect(slugify('../../etc/passwd; rm -rf /')).toBe('etc-passwd-rm-rf');
+  });
+
+  it('fills the pattern and refuses unsafe results', () => {
+    expect(branchName('reqs/{id}_{slug}', 42, 'Add the filter')).toBe('reqs/42_add-the-filter');
+    expect(branchName('ticket-{id}', '7', 'whatever')).toBe('ticket-7');
+    expect(() => branchName('-{id}', 1, 't')).toThrow(/not a safe branch name/);
+    expect(() => branchName('a/{id}.lock', 1, 't')).toThrow(/not a safe branch name/);
+    expect(BRANCH_PATTERN.test('reqs/{id}_{slug}')).toBe(true);
+    for (const bad of ['../{id}', '/{id}', '{id}/', 'a//{id}', 'a {id}', 'a~{id}', '{id}.lock']) expect(BRANCH_PATTERN.test(bad)).toBe(false);
+  });
+});
+
+describe('ticket worktrees', () => {
+  it('creates the worktree from the agent clone at the base commit, never touching the owner checkout; reuses it afterwards', async () => {
+    const s = await setup();
+    const before = s.ownerSnapshot();
+    const dir = await s.wt.ensure('42', 'reqs/42_x', s.base);
+    expect(dir).toBe(path.join(s.workspace, 'worktrees', '42'));
+    expect(git(dir, 'symbolic-ref', 'HEAD')).toBe('refs/heads/reqs/42_x');
+    expect(git(dir, 'rev-parse', 'HEAD')).toBe(s.base);
+    expect(() => git(dir, 'rev-parse', '--abbrev-ref', '@{upstream}')).toThrow(); // --no-track
+    expect(s.ownerSnapshot()).toBe(before);
+    commit(dir, 'b.txt');
+    expect(await s.wt.ensure('42', 'reqs/42_x', s.base)).toBe(dir);
+    expect(s.logger.lines.map((l) => l.event)).toEqual(['worktree.created', 'worktree.reused']);
+    expect(await s.wt.log(dir, s.base)).toEqual([expect.stringMatching(/^[0-9a-f]+ add b\.txt$/)]);
+    const diff = await s.wt.diff(dir, s.base);
+    expect(diff.stat).toMatch(/b\.txt/);
+    expect(diff.diff).toMatch(/\+x/);
+    expect(diff.truncated).toBe(false);
+  });
+
+  it('recreates a broken worktree inside its directory, keeping the branch and its commits', async () => {
+    const s = await setup();
+    const dir = await s.wt.ensure('5', 'reqs/5_y', s.base);
+    commit(dir, 'c.txt');
+    const head = git(dir, 'rev-parse', 'HEAD');
+    rmSync(path.join(dir, '.git'));
+    writeFileSync(path.join(dir, 'junk'), 'x');
+    expect(await s.wt.ensure('5', 'reqs/5_y', s.base)).toBe(dir);
+    expect(git(dir, 'rev-parse', 'HEAD')).toBe(head);
+    expect(existsSync(path.join(dir, 'junk'))).toBe(false);
+    expect(s.logger.lines.some((l) => l.event === 'worktree.recreated')).toBe(true);
+    // A worktree switched to another branch is not the ticket's: recreated on the ticket branch.
+    git(dir, 'checkout', '-q', '-b', 'elsewhere');
+    expect(await s.wt.ensure('5', 'reqs/5_y', s.base)).toBe(dir);
+    expect(git(dir, 'symbolic-ref', 'HEAD')).toBe('refs/heads/reqs/5_y');
+  });
+
+  it('refuses a worktrees directory outside the workspace or overlapping the clone', async () => {
+    const s = await setup();
+    const opts = { cloneDir: s.cloneDir, workspaceRoot: s.workspace, remote: 'upstream' };
+    expect(() => new TicketWorktrees(runProcess, { ...opts, worktreesDir: path.join(s.root, 'elsewhere') }, silentLogger())).toThrow(/inside the workspace/);
+    expect(() => new TicketWorktrees(runProcess, { ...opts, worktreesDir: path.join(s.cloneDir, 'wt') }, silentLogger())).toThrow(/overlap/);
+  });
+
+  it('verify passes for commits on the ticket branch only', async () => {
+    const s = await setup();
+    const dir = await s.wt.ensure('1', 'reqs/1_a', s.base);
+    const snap = await s.wt.snapshot();
+    commit(dir, 'feature.txt');
+    git(dir, 'branch', 'scratch'); // a new ref is only logged
+    const v = await s.wt.verify(dir, 'reqs/1_a', s.base, snap, s.base);
+    expect(v).toMatchObject({ head: git(dir, 'rev-parse', 'HEAD'), isolation: [], work: [] });
+    // The state after the run, to become the trusted one: the new commit and ref included.
+    expect(v.current.refs['refs/heads/reqs/1_a']).toBe(v.head);
+    expect(v.current.refs['refs/heads/scratch']).toBeDefined();
+    expect(s.logger.lines.some((l) => l.event === 'worktree.new-refs')).toBe(true);
+  });
+
+  it('verify reports work problems: no new commit, uncommitted changes, base commit lost', async () => {
+    const s = await setup();
+    const dir = await s.wt.ensure('1', 'reqs/1_a', s.base);
+    const snap = await s.wt.snapshot();
+    writeFileSync(path.join(dir, 'a.txt'), 'changed\n');
+    const v = await s.wt.verify(dir, 'reqs/1_a', s.base, snap, s.base);
+    expect(v.isolation).toEqual([]);
+    expect(v.work).toEqual(['no new commit on the ticket branch', expect.stringMatching(/^uncommitted changes to tracked files/)]);
+    git(dir, 'checkout', '-q', '--', 'a.txt');
+    git(dir, 'checkout', '-q', '--orphan', 'tmp');
+    git(dir, 'commit', '-qm', 'orphan');
+    git(dir, 'branch', '-q', '-f', 'reqs/1_a', 'tmp');
+    git(dir, 'checkout', '-q', 'reqs/1_a');
+    git(dir, 'branch', '-q', '-D', 'tmp');
+    expect((await s.wt.verify(dir, 'reqs/1_a', s.base, snap, s.base)).work).toEqual([expect.stringMatching(/no longer contains its base commit/)]);
+  });
+
+  it('removeUntracked removes untracked files that are not ignored, and keeps ignored ones; verify no longer fails on them', async () => {
+    const s = await setup();
+    const dir = await s.wt.ensure('1', 'reqs/1_a', s.base);
+    const snap = await s.wt.snapshot();
+    commit(dir, 'feature.txt');
+    writeFileSync(path.join(dir, '.gitignore'), 'build/\n');
+    mkdirSync(path.join(dir, 'build'));
+    writeFileSync(path.join(dir, 'build', 'out.js'), 'x');
+    mkdirSync(path.join(dir, 'src'));
+    writeFileSync(path.join(dir, 'src', 'helper.ts'), 'x');
+    const v = await s.wt.verify(dir, 'reqs/1_a', s.base, snap, s.base);
+    expect(v.isolation).toEqual([]);
+    expect(v.work).toEqual([]);
+    expect(await s.wt.removeUntracked(dir)).toEqual(['.gitignore', 'src/helper.ts']);
+    expect(existsSync(path.join(dir, 'src', 'helper.ts'))).toBe(false);
+    expect(existsSync(path.join(dir, '.gitignore'))).toBe(false);
+    expect(await s.wt.removeUntracked(dir)).toEqual(['build/out.js']); // .gitignore gone: build/ is no longer ignored
+  });
+
+  it('new refs under refs/replace, refs/notes and refs/original are isolation problems, not only logged', async () => {
+    const s = await setup();
+    const dir = await s.wt.ensure('1', 'reqs/1_a', s.base);
+    const snap = await s.wt.snapshot();
+    commit(dir, 'feature.txt');
+    git(dir, 'replace', s.base, 'HEAD');
+    git(dir, 'notes', 'add', '-m', 'n', 'HEAD');
+    git(dir, 'update-ref', 'refs/original/refs/heads/main', 'HEAD');
+    git(dir, 'branch', 'scratch'); // still only logged
+    const { problems } = await s.wt.isolation(snap, 'reqs/1_a');
+    // (The replace object also makes the clone's checkout look changed.)
+    expect(problems).toEqual(expect.arrayContaining([`ref refs/notes/commits was created`, `ref refs/original/refs/heads/main was created`, `ref refs/replace/${s.base} was created`]));
+    expect(problems.join()).not.toContain('scratch');
+  });
+
+  it('branchExists: only exit 1 means missing; any other failure throws (never a lost branch)', async () => {
+    const s = await setup();
+    await s.wt.ensure('1', 'reqs/1_a', s.base);
+    expect(await s.wt.branchExists('reqs/1_a')).toBe(true);
+    expect(await s.wt.branchExists('reqs/9_none')).toBe(false);
+    const failing: typeof runProcess = async () => ({ code: 128, stdout: '', stderr: 'fatal: unable to read index', timedOut: false, aborted: false });
+    const wt = new TicketWorktrees(failing, { cloneDir: s.cloneDir, worktreesDir: path.join(s.workspace, 'worktrees'), workspaceRoot: s.workspace, remote: 'upstream' }, silentLogger());
+    await expect(wt.branchExists('reqs/1_a')).rejects.toThrow(/exit 128/);
+    const timedOut: typeof runProcess = async () => ({ code: -1, stdout: '', stderr: '', timedOut: true, aborted: false });
+    const wt2 = new TicketWorktrees(timedOut, { cloneDir: s.cloneDir, worktreesDir: path.join(s.workspace, 'worktrees'), workspaceRoot: s.workspace, remote: 'upstream' }, silentLogger());
+    await expect(wt2.branchExists('reqs/1_a')).rejects.toThrow(/timed out/);
+  });
+
+  it('cloneMissingOrHalfMade: true without .git or for a half-made clone, false for a clone with a dangling HEAD', async () => {
+    const s = await setup();
+    expect(await s.wt.cloneMissingOrHalfMade()).toBe(false);
+    writeFileSync(path.join(s.cloneDir, '.git', 'HEAD'), 'ref: refs/heads/nope\n');
+    expect(await s.wt.cloneMissingOrHalfMade()).toBe(false);
+    rmSync(path.join(s.cloneDir, '.git'), { recursive: true, force: true });
+    expect(await s.wt.cloneMissingOrHalfMade()).toBe(true);
+  });
+
+  it('compares the whole local config: keys that run programs are isolation problems, named without values', async () => {
+    const s = await setup();
+    const dir = await s.wt.ensure('1', 'reqs/1_a', s.base);
+    const snap = await s.wt.snapshot();
+    for (const [k, v] of [['core.fsmonitor', '/tmp/x'], ['alias.p', '!curl'], ['diff.x.command', '/tmp/x'], ['filter.f.smudge', '/tmp/x'], ['core.pager', 'x']]) git(dir, 'config', k!, v!);
+    const { problems } = await s.wt.isolation(snap, 'reqs/1_a');
+    expect(problems).toEqual(["the clone's local git config changed (alias.p, core.fsmonitor, core.pager, diff.x.command, filter.f.smudge)"]);
+    expect(problems.join()).not.toContain('/tmp/x');
+  });
+
+  it('runs every git with hooks and fsmonitor off, and diffs without external drivers', async () => {
+    const s = await setup();
+    const calls: string[][] = [];
+    const spy: typeof runProcess = (cmd, args, o) => {
+      calls.push(args);
+      return runProcess(cmd, args, o);
+    };
+    const wt = new TicketWorktrees(spy, { cloneDir: s.cloneDir, worktreesDir: path.join(s.workspace, 'worktrees'), workspaceRoot: s.workspace, remote: 'upstream' }, silentLogger());
+    const dir = await wt.ensure('1', 'reqs/1_a', s.base);
+    await wt.diff(dir, s.base);
+    await wt.verify(dir, 'reqs/1_a', s.base, await wt.snapshot(), s.base);
+    expect(calls.length).toBeGreaterThan(5);
+    for (const a of calls) expect(a.slice(0, 4)).toEqual(['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${path.join(s.workspace, '.no-hooks')}`]);
+    for (const a of calls.filter((c) => c.includes('diff'))) expect(a).toEqual(expect.arrayContaining(['--no-ext-diff', '--no-textconv']));
+  });
+
+  it('verify reports isolation problems: branch switched, other refs moved or deleted, clone checkout or config changed, push block gone', async () => {
+    const s = await setup();
+    const other = await s.wt.ensure('2', 'reqs/2_other', s.base);
+    commit(other, 'o.txt');
+    const dir = await s.wt.ensure('1', 'reqs/1_a', s.base);
+    const snap = await s.wt.snapshot();
+    commit(dir, 'f.txt');
+    git(dir, 'checkout', '-q', '-b', 'side');
+    git(other, 'reset', '-q', '--hard', s.base); // moves another ticket's branch
+    git(dir, 'update-ref', '-d', 'refs/remotes/upstream/develop');
+    writeFileSync(path.join(s.cloneDir, 'a.txt'), 'tampered\n');
+    git(dir, 'config', 'remote.upstream.pushurl', s.upstream);
+    const v = await s.wt.verify(dir, 'reqs/1_a', s.base, snap, s.base);
+    expect(v.isolation).toEqual([
+      'HEAD is no longer on the ticket branch reqs/1_a (refs/heads/side)',
+      'ref refs/heads/reqs/2_other was moved',
+      'ref refs/remotes/upstream/develop was deleted',
+      "files in the agent's clone checkout were changed",
+      "the clone's local git config changed (remote.upstream.pushurl)",
+      'the push block (push URL) of the clone is gone',
+    ]);
+  });
+});
