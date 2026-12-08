@@ -107,6 +107,8 @@ interface Options {
   noSmokeDeps?: boolean;
   /** Findings of each review in turn (default: none). */
   reviews?: Array<Array<{ severity: string; file: string; line: number | null; summary: string }>>;
+  /** The fix run returns without committing anything. */
+  fixLeavesNoCommit?: boolean;
 }
 
 async function harness(opts: Options = {}) {
@@ -170,6 +172,7 @@ async function harness(opts: Options = {}) {
     }
     if (req.prompt.startsWith('You are fixing')) {
       const n = ++count.fix;
+      if (opts.fixLeavesNoCommit) return ok({ summary: 'Nothing changed', unresolved: ['not a code problem'] });
       modelCommits(req.cwd, `fix-${n}.txt`);
       return ok({ summary: 'Fixed', unresolved: [] });
     }
@@ -347,6 +350,16 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     expect(h.events()).toContain('smoke.reused');
     expect(t.state).toBe('SMOKE_PASSED');
     expect(t.fixCycles).toBe(1);
+  });
+
+  it('a smoke fix that leaves no commit still fails (only a review fix with failing tests may), and blocks after its attempts', async () => {
+    const h = await harness({ smokes: [failed()], fixLeavesNoCommit: true });
+    await h.approve(12);
+    await h.drain();
+    expect(h.store.get('12')!).toMatchObject({ state: 'BLOCKED', failedStep: 'fix', previousState: 'FIXING' });
+    expect(h.count.fix).toBe(3);
+    expect(h.count.review).toBe(1);
+    expect(h.events()).not.toContain('fix.no-change');
   });
 
   it('a login page blocks at once with smoke-login; after RETRY the smoke runs again', async () => {

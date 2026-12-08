@@ -266,6 +266,65 @@ describe('M2 workflow: implement → review → fix (real git, scripted model)',
     expect(h.runs.find((r) => r.prompt.startsWith('You are fixing'))!.prompt).toContain('FAIL grid.test.ts: expected 2');
   });
 
+  describe('a review fix with only failing tests (no blocking finding) may leave no commit', () => {
+    const envFailure: TestRun = { command: 'npm test', exitCode: 1, passed: false, timedOut: false, durationMs: 300, output: 'npm error config option not allowed in this environment' };
+    const noChange = () => ok({ summary: 'No change: the failure is environmental', unresolved: ['npm refused an option of the user configuration'] });
+
+    it('the fix is accepted unchanged and the review runs the tests again; passing now → clean → SMOKE_TESTING', async () => {
+      const h = await harness({ tests: [[envFailure]], reviews: [[finding('nit', 'naming')], []], fix: noChange });
+      await h.approve(60);
+      await h.drain();
+      const t = h.store.get('60')!;
+      expect(t.state).toBe('SMOKE_TESTING');
+      expect(t.reviewRounds).toBe(1);
+      expect(h.phases()).toEqual(['analyze', 'implement', 'review', 'fix', 'review']);
+      // The second review did not reuse the stored review of the same HEAD: the tests ran again.
+      expect(h.count.tests).toBe(2);
+      expect(h.count.fix).toBe(1);
+      expect(t.work.review!.tests.every((x) => x.passed)).toBe(true);
+      expect(h.logger.lines.find((l) => l.event === 'fix.no-change')!.data).toMatchObject({ ticketId: '60', round: 1 });
+      const dir = path.join(h.workspace, 'worktrees', '60');
+      expect(git(dir, 'log', '--format=%s', `${h.upstreamDevelop}..HEAD`)).toBe('Add feature.txt');
+      // The prompt tells the model not to work around an environmental failure.
+      expect(h.runs.find((r) => r.prompt.startsWith('You are fixing'))!.prompt).toMatch(/cause unrelated to the code[\s\S]*make no commit/);
+    });
+
+    it('tests still failing: each round counts, and the loop ends in the review-limit block', async () => {
+      const h = await harness({ maxReviewRounds: 2, tests: [[envFailure], [envFailure], [envFailure], [envFailure]], fix: noChange });
+      await h.approve(61);
+      await h.drain(8);
+      expect(h.store.get('61')!).toMatchObject({ state: 'BLOCKED', failedStep: 'review-limit', previousState: 'REVIEWING', reviewRounds: 2 });
+      expect(h.phases()).toEqual(['analyze', 'implement', 'review', 'fix', 'review', 'fix', 'review']);
+      expect(h.count.tests).toBe(3);
+      expect(h.logger.lines.filter((l) => l.event === 'fix.no-change')).toHaveLength(2);
+    });
+
+    it('with a blocking finding, a fix that leaves no commit still fails as before', async () => {
+      const h = await harness({ tests: [[envFailure]], reviews: [[finding('major')]], fix: noChange });
+      await h.approve(62);
+      await h.drain();
+      expect(h.store.get('62')!).toMatchObject({ state: 'BLOCKED', failedStep: 'fix', previousState: 'FIXING' });
+      expect(h.count.fix).toBe(3);
+      expect(h.count.tests).toBe(1);
+      expect(h.logger.lines.some((l) => l.event === 'fix.no-change')).toBe(false);
+      expect(h.runs.find((r) => r.prompt.startsWith('You are fixing'))!.prompt).not.toMatch(/cause unrelated to the code/);
+    });
+
+    it('uncommitted changes still fail the fix', async () => {
+      const h = await harness({
+        tests: [[envFailure]],
+        fix: (req) => {
+          writeFileSync(path.join(req.cwd, 'feature.txt'), 'changed\n');
+          return noChange();
+        },
+      });
+      await h.approve(63);
+      await h.drain();
+      expect(h.store.get('63')!).toMatchObject({ state: 'BLOCKED', failedStep: 'fix', previousState: 'FIXING' });
+      expect(h.count.tests).toBe(1);
+    });
+  });
+
   it('blocks at once, without retrying, when a shell run reaches outside its worktree', async () => {
     const h = await harness({
       implement: (req) => {

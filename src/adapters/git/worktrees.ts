@@ -246,12 +246,13 @@ export class TicketWorktrees {
   /**
    * Checks a worktree after a shell run (implement or fix). Isolation: HEAD is
    * still the ticket branch and `isolation(trusted)` finds nothing. Work: the
-   * branch still contains `baseCommit`, HEAD moved past `mustMoveFrom`, no
+   * branch still contains `baseCommit`, HEAD moved past `mustMoveFrom` (not
+   * checked when null), no
    * change to a tracked file was left uncommitted (untracked files are
    * removed by the caller, see `removeUntracked`). `current` is the clone's state after the run: the next trusted
    * state when isolation is empty.
    */
-  async verify(dir: string, branch: string, baseCommit: string, trusted: WorkSnapshot, mustMoveFrom: string): Promise<VerifyResult> {
+  async verify(dir: string, branch: string, baseCommit: string, trusted: WorkSnapshot, mustMoveFrom: string | null): Promise<VerifyResult> {
     const work: string[] = [];
     const ref = await this.probe(['-C', dir, 'symbolic-ref', '-q', 'HEAD']);
     const { current, problems: isolation } = await this.isolation(trusted, branch);
@@ -261,7 +262,7 @@ export class TicketWorktrees {
     const head = await this.head(dir);
     const ancestor = await this.probe(['-C', dir, 'merge-base', '--is-ancestor', baseCommit, 'HEAD']);
     if (ancestor.code !== 0) work.push(`the branch no longer contains its base commit ${baseCommit.slice(0, 12)}`);
-    if (head === mustMoveFrom) work.push('no new commit on the ticket branch');
+    if (mustMoveFrom !== null && head === mustMoveFrom) work.push('no new commit on the ticket branch');
     const dirty = (await this.git(['-C', dir, 'status', '--porcelain', '--untracked-files=no'])).stdout.trim();
     if (dirty) work.push(`uncommitted changes to tracked files: ${excerpt(dirty, 200)}`);
     return { head, isolation, work, current };

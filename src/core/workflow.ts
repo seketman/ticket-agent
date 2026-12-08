@@ -82,7 +82,7 @@ export interface Worktrees {
   diff(dir: string, baseCommit: string): Promise<{ stat: string; diff: string; truncated: boolean }>;
   snapshot(): Promise<WorkSnapshot>;
   isolation(trusted: WorkSnapshot, ownBranch: string | null): Promise<{ current: WorkSnapshot; problems: string[] }>;
-  verify(dir: string, branch: string, baseCommit: string, trusted: WorkSnapshot, mustMoveFrom: string): Promise<VerifyResult>;
+  verify(dir: string, branch: string, baseCommit: string, trusted: WorkSnapshot, mustMoveFrom: string | null): Promise<VerifyResult>;
 }
 
 /** What the work phases (M2: implement, review, fix; M3: smoke) need besides the M1 dependencies. */
@@ -687,8 +687,9 @@ export class TicketWorkflow {
    * aborted, best effort) the worktree is verified against that trusted
    * state: reaching outside the worktree blocks at once; otherwise the state
    * after the run becomes the trusted one. A process that could not be
-   * killed blocks at once (orphan). No new commit, uncommitted changes or
-   * untracked files fail the attempt like any run failure.
+   * killed blocks at once (orphan). No new commit (unless `mustMoveFrom` is
+   * null), uncommitted changes or untracked files fail the attempt like any
+   * run failure.
    */
   /**
    * Before any run of model-written code (a shell phase, or the smoke phase's
@@ -718,7 +719,7 @@ export class TicketWorkflow {
     work: WorkDeps,
     at: { dir: string; branch: string; baseCommit: string },
     prompt: string,
-    mustMoveFrom: string,
+    mustMoveFrom: string | null,
   ): Promise<{ head: string; removed: string[] }> {
     const { config, store, logger } = this.deps;
     await this.codeRunGate(ticket, work, 'shell run');
@@ -835,7 +836,9 @@ export class TicketWorkflow {
     const at = await this.worktreeFor(ticket, detail, work);
     const head = await this.gitStep(() => work.worktrees.head(at.dir), 'review');
     let state: WorkState = store.get(ticket.id)!.work;
-    let review = state.review?.head === head ? state.review : undefined;
+    // Reused for a replay on the same HEAD, but not after a fix that left HEAD
+    // unchanged (fixedHead is cleared by every new review): the tests run again.
+    let review = state.review?.head === head && state.fixedHead !== head ? state.review : undefined;
     if (review) {
       logger.info('review.reused', { ticketId: ticket.id, head });
     } else {
@@ -910,7 +913,13 @@ export class TicketWorkflow {
     logger.info('ticket.review-clean', { ticketId: ticket.id, branch: at.branch, head: review.head });
   }
 
-  /** FIXING: the model fixes the review's findings and failing tests, and commits; then REVIEWING again. */
+  /**
+   * FIXING: the model fixes the review's findings and failing tests, and
+   * commits; then REVIEWING again. A review fix with no blocking finding (only
+   * failing tests) may leave no commit: the tests may have failed for a cause
+   * outside the code, so the ticket goes back to REVIEWING and the review
+   * re-runs them on the same HEAD (see `review`); review rounds still count.
+   */
   private async fix(ticket: TicketRow, detail: WorkItemDetail, work: WorkDeps): Promise<void> {
     const { store, config, logger } = this.deps;
     const at = await this.worktreeFor(ticket, detail, work);
@@ -929,10 +938,13 @@ export class TicketWorkflow {
       const head = await this.gitStep(() => work.worktrees.head(at.dir), 'fix');
       const fixCommits = head === fixFrom ? [] : await this.gitStep(() => work.worktrees.log(at.dir, fixFrom), 'fix');
       const threshold = config.workflow.reviewBlockingSeverity;
+      const findings = review.findings.filter((f) => isBlocking(f, threshold));
+      // Only failing tests to fix: a run that changes nothing is accepted (an environmental failure).
+      const mayStay = !smoke && findings.length === 0;
       const prompt = fixPrompt({
         ...this.workContext(ticket, detail, at.branch, at.baseCommit, []),
         round: ticket.reviewRounds,
-        findings: review.findings.filter((f) => isBlocking(f, threshold)),
+        findings,
         failingTests: review.tests.filter((t) => !t.passed),
         fixCommits,
         ...(smoke
@@ -945,7 +957,8 @@ export class TicketWorkflow {
             }
           : {}),
       });
-      const { head: fixedHead, removed } = await this.shellRun(ticket, 'fix', work, at, prompt, fixFrom);
+      const { head: fixedHead, removed } = await this.shellRun(ticket, 'fix', work, at, prompt, mayStay ? null : fixFrom);
+      if (fixedHead === fixFrom) logger.info('fix.no-change', { ticketId: ticket.id, round: ticket.reviewRounds });
       state = { ...store.get(ticket.id)!.work, fixedHead, removedUntracked: removed };
       store.saveWork(ticket.id, state);
     } else {

@@ -156,6 +156,11 @@ export function fixPrompt(ctx: FixContext): string {
     '',
     ...shellRules(ctx),
     '- Fix every listed finding and failing test, and commit. If a finding is wrong, leave the code as is and say why in unresolved.',
+    ...(!ctx.findings.length && ctx.failingTests.length
+      ? [
+          '- If the failing test output shows a cause unrelated to the code (tooling, network, or configuration outside the repository), do not change code or configuration to work around it: make no commit and explain the cause in unresolved. The orchestrator runs the tests again.',
+        ]
+      : []),
     '',
     'When done, return a JSON object with:',
     '- summary: what you changed and committed;',
