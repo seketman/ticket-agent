@@ -19,7 +19,7 @@ import { Inbox } from '../../src/storage/inbox.js';
 import { TicketStore } from '../../src/storage/ticketStore.js';
 import { silentLogger, validRawConfig, workItem } from './fixtures.js';
 import { SandboxCodeHost } from '../../src/adapters/sandbox/codeHost.js';
-import type { CodeHostDeps } from '../../src/core/workflow.js';
+import type { CodeHostDeps, SmokeDeps } from '../../src/core/workflow.js';
 import type { PullRequest } from '../../src/core/ports.js';
 
 /** Temporary directories of the current test; remove them in the test file's afterEach (cleanupDirs). */
@@ -86,7 +86,7 @@ export class FakeApp implements AppRunner {
   async start(worktree: string, options: AppStartOptions): Promise<AppSession> {
     this.starts.push(worktree);
     if (this.busy.length) throw new AppStartError(`Port(s) ${this.busy.join(', ')} already in use.`, 'app-port-busy');
-    options.onSpawn?.({ name: 'api', pid: 4242 });
+    options.onSpawn?.({ name: 'api', pid: 4242, program: '/bin/sh' });
     this.sideEffect?.(worktree);
     if (this.startError) throw this.startError;
     return {
@@ -357,7 +357,7 @@ export async function harness(opts: Options = {}) {
   const artifactsRoot = path.join(root, 'data', 'artifacts');
   let n = 0;
   const shutdown = new AbortController();
-  const smokeDeps = { app, env: { PATH: '/usr/bin' }, artifactsRoot, signal: shutdown.signal };
+  const smokeDeps: SmokeDeps & { app: FakeApp } = { app, env: { PATH: '/usr/bin' }, artifactsRoot, signal: shutdown.signal };
   const work = {
     worktrees,
     runTests: async () => [{ command: 'npm test', exitCode: 0, passed: true, timedOut: false, durationMs: 1200, output: 'all passed' }],

@@ -45,7 +45,9 @@ import type {
   WorkItemReader,
   WorkItemWriter,
 } from './core/ports.js';
-import { childEnv, runProcess, scrubbedRunner, type ProcessRunner } from './core/process.js';
+import { childEnv, childProcesses, killTreeAsync, runProcess, scrubbedRunner, type ProcessRunner } from './core/process.js';
+import { CHILDREN_STOP_BOUND_MS, type ChildRegistry } from './core/childRegistry.js';
+import { processInspector } from './core/processInfo.js';
 import { createJsonlLogger, errorFields, type Logger } from './logging/logger.js';
 import { registerSecret } from './logging/redact.js';
 import { DpapiSecretBackend } from './secrets/dpapi.js';
@@ -148,6 +150,12 @@ export async function preflight(config: Config, adapters: Adapters, logger: Logg
 export interface RunningOrchestrator {
   /** Stops polling, closes the database and frees the owner lock. Idempotent; never skips the release. */
   stop(): Promise<void>;
+  /**
+   * Shutdown cannot wait (console closing, or a second signal): the event in
+   * progress is given up at once and every child tree is killed now. stop()
+   * still has to be called. Idempotent.
+   */
+  abortNow?(): void;
   /** Settles when the orchestrator stops by itself (e.g. the PAT expired while running). Never settles after stop(). */
   halted: Promise<PollerHaltReason>;
 }
@@ -155,26 +163,67 @@ export interface RunningOrchestrator {
 /** Exit code when the orchestrator halted by itself, so Task Scheduler's restart-on-failure applies. */
 export const EXIT_HALTED = 2;
 
-export const SHUTDOWN_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const; // SIGBREAK: Windows console close / Ctrl+Break
+// SIGBREAK: Ctrl+Break on Windows. SIGHUP: the Windows console window is closing (Windows ends the process a few seconds later).
+export const SHUTDOWN_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP'] as const;
+
+/** Signals that leave no time to wait for the event in progress: its children are killed at once. */
+export const URGENT_SIGNALS: ReadonlySet<string> = new Set(['SIGHUP']);
 
 /**
  * Waits for a shutdown signal or a halt, whichever comes first, then stops the
  * orchestrator. Returns the process exit code: 0 after a signal,
- * EXIT_HALTED after a halt.
+ * EXIT_HALTED after a halt. The listeners stay until stop() finished, so a
+ * second Ctrl+C does not kill the process with its children still running
+ * (issue #1): it, or a console close, calls `abortNow` instead.
  */
 export async function runUntilStopped(
   orchestrator: RunningOrchestrator,
-  signals: Pick<EventEmitter, 'once' | 'off'> = process,
+  signals: Pick<EventEmitter, 'on' | 'off'> = process,
 ): Promise<number> {
-  let onSignal!: () => void;
-  const signalled = new Promise<'signal'>((resolve) => {
-    onSignal = () => resolve('signal');
-    for (const s of SHUTDOWN_SIGNALS) signals.once(s, onSignal);
+  let resolveSignal!: () => void;
+  const signalled = new Promise<'signal'>((resolve) => (resolveSignal = () => resolve('signal')));
+  let seen = false;
+  const handlers = SHUTDOWN_SIGNALS.map((name) => {
+    const handler = () => {
+      if (seen || URGENT_SIGNALS.has(name)) orchestrator.abortNow?.();
+      seen = true;
+      resolveSignal();
+    };
+    signals.on(name, handler);
+    return [name, handler] as const;
   });
-  const outcome = await Promise.race([signalled, orchestrator.halted.then(() => 'halted' as const)]);
-  for (const s of SHUTDOWN_SIGNALS) signals.off(s, onSignal);
-  await orchestrator.stop();
-  return outcome === 'halted' ? EXIT_HALTED : 0;
+  try {
+    const outcome = await Promise.race([signalled, orchestrator.halted.then(() => 'halted' as const)]);
+    await orchestrator.stop();
+    return outcome === 'halted' ? EXIT_HALTED : 0;
+  } finally {
+    for (const [name, handler] of handlers) signals.off(name, handler);
+  }
+}
+
+/**
+ * The last line of defence (issue #1): when the process exits with child
+ * trees still tracked (a path that skipped stop(), or one whose stop could
+ * not wait), they are killed synchronously. Returns the uninstaller.
+ */
+export function killChildrenOnExit(children: ChildRegistry = childProcesses, emitter: Pick<EventEmitter, 'once' | 'off'> = process): () => void {
+  const onExit = () => {
+    children.killAllSync();
+  };
+  emitter.once('exit', onExit);
+  return () => emitter.off('exit', onExit);
+}
+
+/**
+ * Stops every child tree still tracked, bounded, and logs
+ * `shutdown.children-stopped` with the counts (and the pids and labels of
+ * any still running). Never throws.
+ */
+export async function stopChildren(children: ChildRegistry, logger: Pick<Logger, 'info' | 'error'>, boundMs: number = CHILDREN_STOP_BOUND_MS): Promise<void> {
+  const report = await children.stopAll(boundMs);
+  const fields = { count: report.count, stopped: report.stopped, stillRunning: report.stillRunning.length };
+  if (report.stillRunning.length) logger.error('shutdown.children-stopped', { ...fields, processes: report.stillRunning });
+  else logger.info('shutdown.children-stopped', fields);
 }
 
 /** Seams for tests; production uses the defaults. */
@@ -198,6 +247,8 @@ export interface OrchestratorDeps {
   env?: NodeJS.ProcessEnv;
   /** Clock for startup decisions (the owner's unisolated-shell exception); defaults to the system clock. */
   now?: () => Date;
+  /** The tracked child trees stopped at shutdown; defaults to every child this process spawns. */
+  children?: ChildRegistry;
 }
 
 /**
@@ -391,6 +442,8 @@ export function buildWorker({
         env: modelEnv,
         artifactsRoot: path.join(paths.root, 'artifacts'),
         signal: shutdown.signal,
+        // Issue #1: a leftover from an interrupted run is stopped only when it is proven to be the agent's own.
+        leftovers: { inspect: processInspector(baseRun, { env: childEnv(secretRefs(config)) }), killTree: (pid) => killTreeAsync(pid), worktreesDir: paths.worktrees },
       },
     },
     codeHost,
@@ -699,6 +752,7 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
     void poller.halted.then((reason) => runningHeartbeat?.halt(reason));
 
     const openDb = db;
+    const children = deps.children ?? childProcesses;
     const releaseLock = release;
     const runningPoller = poller;
     let stopping: Promise<void> | undefined;
@@ -710,6 +764,8 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
           await startedWorker?.worker.stop();
         } finally {
           await runningPoller.stop();
+          // Issue #1: whatever child tree is still running (a kill that failed, a run outside the worker) is stopped too.
+          await stopChildren(children, logger);
         }
       } finally {
         try {
@@ -732,6 +788,10 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
     return {
       halted: runningPoller.halted,
       stop: () => (stopping ??= shutdown()),
+      abortNow: () => {
+        startedWorker?.worker.abortNow();
+        void children.stopAll();
+      },
     };
   } catch (err) {
     logger.error('orchestrator.start-failed', errorFields(err));

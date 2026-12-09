@@ -126,8 +126,11 @@ export interface WorkState {
   ownerChangeWaived?: boolean;
   /** M3: the fix cycle a smoke fix belongs to, set with fixSource 'smoke' (the fix prompt names it). */
   smokeFixCycle?: number;
-  /** M3: app processes started and not yet stopped (cleared after a verified stop); a crash leaves them here. */
-  app?: Array<{ name: string; pid: number }>;
+  /**
+   * M3: app processes started and not yet stopped (cleared after a verified stop); a crash leaves them here.
+   * v0.17 (issue #1): with the OS start time read right after the spawn, when it could be read.
+   */
+  app?: Array<{ name: string; pid: number; startedAt?: string }>;
   /**
    * When the ticket was completed: its Finish Date and the metrics' end, stored once for replays. M4: set
    * when the PR is merged; cleared when the owner's CHANGES send it back to work. A ticket M3 completed at

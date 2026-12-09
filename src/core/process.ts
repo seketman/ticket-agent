@@ -1,4 +1,6 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { ChildRegistry, type TreeKiller } from './childRegistry.js';
 
 export interface ProcessResult {
   code: number;
@@ -93,6 +95,59 @@ export function killTree(pid: number, platform: NodeJS.Platform = process.platfo
   }
 }
 
+/** How long a `taskkill` may run before the kill is given up on. */
+export const TASKKILL_TIMEOUT_MS = 5_000;
+
+const TASKKILL_ARGS = (pid: number) => ['/PID', String(pid), '/T', '/F'];
+
+/** `killTree`, settling once the kill command finished (Windows) or at once (POSIX). Never rejects. */
+export function killTreeAsync(pid: number, platform: NodeJS.Platform = process.platform): Promise<void> {
+  if (platform !== 'win32') {
+    killTree(pid, platform);
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let timer: NodeJS.Timeout | undefined;
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    try {
+      const killer = spawn('taskkill', TASKKILL_ARGS(pid), { shell: false, windowsHide: true, stdio: 'ignore' });
+      killer.once('error', done);
+      killer.once('exit', done);
+      timer = setTimeout(done, TASKKILL_TIMEOUT_MS);
+    } catch {
+      done();
+    }
+  });
+}
+
+/** `killTree`, synchronous: for the process 'exit' handler. Never throws. */
+export function killTreeSync(pid: number, platform: NodeJS.Platform = process.platform): void {
+  if (platform !== 'win32') {
+    killTree(pid, platform);
+    return;
+  }
+  try {
+    spawnSync('taskkill', TASKKILL_ARGS(pid), { shell: false, windowsHide: true, stdio: 'ignore', timeout: TASKKILL_TIMEOUT_MS });
+  } catch {
+    // Exiting anyway.
+  }
+}
+
+/** The tree killer of this platform. */
+export function treeKiller(platform: NodeJS.Platform = process.platform): TreeKiller {
+  return { kill: (pid) => killTreeAsync(pid, platform), killSync: (pid) => killTreeSync(pid, platform) };
+}
+
+/**
+ * The agent's child process trees (issue #1): every child `runProcess` and
+ * the app runner spawn is tracked here while its root runs, so shutdown and
+ * the process 'exit' handler can stop what is still alive.
+ */
+export const childProcesses = new ChildRegistry(treeKiller());
+
 /**
  * Runs a program without a shell. Settles exactly once:
  * - on 'close' (the normal case), or on 'exit' plus `EXIT_GRACE_MS` when a
@@ -107,8 +162,11 @@ export function killTree(pid: number, platform: NodeJS.Platform = process.platfo
  */
 export const runProcess: ProcessRunner = (command, args, options = {}) => runProcessWith(killTree, command, args, options);
 
-/** `runProcess` with the tree killer injected, so a failing kill can be tested. */
-export const runProcessWith = (kill: (pid: number) => void, ...[command, args, options = {}]: Parameters<ProcessRunner>): ReturnType<ProcessRunner> =>
+/** `runProcess` with the tree killer (and the registry) injected, so a failing kill can be tested. */
+export const runProcessWith = (
+  kill: (pid: number) => void,
+  ...[command, args, options = {}, registry = childProcesses]: [...Parameters<ProcessRunner>, ChildRegistry?]
+): ReturnType<ProcessRunner> =>
   new Promise((resolve, reject) => {
     const { signal } = options;
     if (signal?.aborted) {
@@ -127,6 +185,8 @@ export const runProcessWith = (kill: (pid: number) => void, ...[command, args, o
       ...(options.cwd ? { cwd: options.cwd } : {}),
       ...(options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
+    // Tracked until the root exits, so shutdown can stop the tree (issue #1).
+    const release = child.pid !== undefined ? registry.track(child.pid, path.basename(command)) : () => {};
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -176,6 +236,7 @@ export const runProcessWith = (kill: (pid: number) => void, ...[command, args, o
       reject(err.code === 'ENOENT' ? new Error(`"${command}" was not found on PATH`) : err);
     });
     child.on('exit', (code) => {
+      release();
       exitCode = code;
       exited = true;
       // The child exited: what remains is only waiting for stdio, never a timeout.

@@ -37,6 +37,7 @@ import {
   writeSmokeArtifacts,
 } from './smoke.js';
 import { safeId } from './pathUtil.js';
+import { type LeftoverDeps, plausibleSpawn, type RecordedProcess, stopProvenLeftovers } from './leftovers.js';
 import {
   fixPrompt,
   implementPrompt,
@@ -120,6 +121,12 @@ export interface SmokeDeps {
   artifactsRoot: string;
   /** Shutdown: stops the app's processes. */
   signal?: AbortSignal;
+  /**
+   * Issue #1: reads each app process's start time when it is spawned, and at
+   * the next start stops a recorded leftover proven to be the agent's own.
+   * Absent: leftovers are only suspected (the port check blocks).
+   */
+  leftovers?: LeftoverDeps;
 }
 
 export { FINISH_DATE_STEP, PhaseError } from './workflowShared.js';
@@ -1237,15 +1244,16 @@ export class TicketWorkflow {
     trusted: WorkSnapshot,
   ): Promise<AppSession> {
     const { store, logger } = this.deps;
-    const leftovers = store.get(ticket.id)!.work.app ?? [];
+    const { remaining: leftovers, gone } = await this.stopOwnLeftovers(ticket.id, deps);
     if (leftovers.length) logger.warn('app.leftover-suspected', { ticketId: ticket.id, processes: leftovers });
     try {
       return await deps.app.start(at.dir, {
         env: deps.env,
         ...(deps.signal ? { signal: deps.signal } : {}),
-        onSpawn: (proc) => {
+        onSpawn: ({ program, ...proc }) => {
           const w = store.get(ticket.id)!.work;
           store.saveWork(ticket.id, { ...w, app: [...(w.app ?? []), proc] });
+          if (deps.leftovers) void this.recordStartTime(ticket.id, proc, program, deps.leftovers);
         },
       });
     } catch (err) {
@@ -1261,6 +1269,8 @@ export class TicketWorkflow {
       let message = startError.message;
       if (startError.step === 'app-port-busy' && leftovers.length) {
         message += ` The agent's own app processes from an interrupted run may still be running (${leftovers.map((p) => `${p.name} pid ${p.pid}`).join(', ')}): end them, then reply RETRY.`;
+      } else if (startError.step === 'app-port-busy' && gone.length) {
+        message += ` The agent's app from an interrupted run (${gone.map((p) => `${p.name} pid ${p.pid}`).join(', ')}) has exited, but a process it started may still hold the port: end it, then reply RETRY.`;
       }
       throw new PhaseError(excerpt(message, APP_OUTPUT_EXCERPT_CHARS), startError.step, { blockNow: startError.step === 'app-orphan' });
     }
@@ -1406,6 +1416,47 @@ export class TicketWorkflow {
     }
     store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, smoke: record, smokeUnverified: undefined });
     return record;
+  }
+
+  /**
+   * Issue #1: the app processes an interrupted run recorded are stopped when
+   * proven to be the agent's own (stopProvenLeftovers), and forgotten. The
+   * rest stay recorded until a verified stop: those still running (suspected)
+   * and those found gone (a child of theirs may still hold a port, and the
+   * port check is retried), both returned for the block reason.
+   */
+  private async stopOwnLeftovers(ticketId: string, deps: SmokeDeps): Promise<{ remaining: RecordedProcess[]; gone: RecordedProcess[] }> {
+    const { store, logger } = this.deps;
+    const recorded = store.get(ticketId)!.work.app ?? [];
+    if (!recorded.length || !deps.leftovers) return { remaining: recorded, gone: [] };
+    const outcome = await stopProvenLeftovers(recorded, deps.leftovers, logger, { context: { ticketId }, ...(deps.signal ? { signal: deps.signal } : {}) });
+    if (outcome.stopped.length) {
+      const kept = recorded.filter((p) => !outcome.stopped.some((s) => s.pid === p.pid && s.name === p.name));
+      const w = store.get(ticketId)!.work;
+      store.saveWork(ticketId, { ...w, app: kept.length ? kept : undefined });
+    }
+    return { remaining: outcome.remaining, gone: outcome.gone };
+  }
+
+  /** Records the OS start time of a just-spawned app process (best effort), so a leftover can later be proven ours. */
+  private async recordStartTime(ticketId: string, proc: { name: string; pid: number }, program: string | undefined, leftovers: LeftoverDeps): Promise<void> {
+    const { store, logger } = this.deps;
+    try {
+      const seen = await leftovers.inspect(proc.pid);
+      if (seen.status !== 'running' || !seen.info.startedAt) return;
+      // The pid may already belong to another process (ours exited at once): never record that one's start time.
+      if (!plausibleSpawn(seen.info, program, leftovers.platform)) {
+        logger.warn('app.start-time-implausible', { ticketId, pid: proc.pid, name: proc.name });
+        return;
+      }
+      const startedAt = seen.info.startedAt;
+      const w = store.get(ticketId)!.work;
+      // Already stopped and forgotten: nothing to add.
+      if (!w.app?.some((p) => p.pid === proc.pid && p.name === proc.name)) return;
+      store.saveWork(ticketId, { ...w, app: w.app.map((p) => (p.pid === proc.pid && p.name === proc.name ? { ...p, startedAt } : p)) });
+    } catch (err) {
+      logger.warn('app.start-time-unrecorded', { ticketId, pid: proc.pid, ...errorFields(err) });
+    }
   }
 
   /** Forgets the app's recorded processes after a verified stop. */

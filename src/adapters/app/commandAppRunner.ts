@@ -7,7 +7,8 @@ import { LOOPBACK_URL } from '../../config/schema.js';
 import type { Logger } from '../../logging/logger.js';
 import { excerpt } from '../../logging/redact.js';
 import { isInside } from '../../core/pathUtil.js';
-import { killTree, type ProcessRunner } from '../../core/process.js';
+import type { ChildRegistry } from '../../core/childRegistry.js';
+import { childProcesses, killTree, type ProcessRunner } from '../../core/process.js';
 import { abortableSleep } from '../../core/time.js';
 import { shellInvocation } from '../../core/testRunner.js';
 import { APP_OUTPUT_EXCERPT_CHARS, describeStop } from '../../core/smoke.js';
@@ -48,6 +49,8 @@ export interface CommandAppRunnerOptions {
   requestTimeoutMs?: number;
   /** How long a killed process may take to exit before it counts as still running. */
   stopGraceMs?: number;
+  /** Where each started process is tracked while it runs, so shutdown stops it (issue #1). */
+  registry?: ChildRegistry;
 }
 
 /** The port of a loopback URL (validated by the config schema). */
@@ -141,6 +144,7 @@ export class CommandAppRunner implements AppRunner {
   private readonly pollMs: number;
   private readonly requestTimeoutMs: number;
   private readonly stopGraceMs: number;
+  private readonly registry: ChildRegistry;
 
   constructor(private readonly opts: CommandAppRunnerOptions) {
     this.platform = opts.platform ?? process.platform;
@@ -151,6 +155,7 @@ export class CommandAppRunner implements AppRunner {
     this.pollMs = opts.pollMs ?? 2000;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 5000;
     this.stopGraceMs = opts.stopGraceMs ?? 5000;
+    this.registry = opts.registry ?? childProcesses;
   }
 
   ports(): number[] {
@@ -259,8 +264,10 @@ export class CommandAppRunner implements AppRunner {
     child.stdout?.setEncoding('utf8').on('data', (d: string) => tail.push(d));
     child.stderr?.setEncoding('utf8').on('data', (d: string) => tail.push(d));
     const entry: Started = { name: s.name, child, pid: child.pid ?? -1, tail, exitCode: null, exited: false, exitPromise: Promise.resolve() };
+    const release = child.pid !== undefined ? this.registry.track(child.pid, `app:${s.name}`) : () => {};
     entry.exitPromise = new Promise<void>((resolve) => {
       child.once('exit', (code) => {
+        release();
         entry.exited = true;
         entry.exitCode = code;
         resolve();
@@ -272,7 +279,7 @@ export class CommandAppRunner implements AppRunner {
       });
     });
     started.push(entry);
-    if (child.pid !== undefined) options.onSpawn?.({ name: s.name, pid: child.pid });
+    if (child.pid !== undefined) options.onSpawn?.({ name: s.name, pid: child.pid, program: shell.command });
     const t0 = Date.now();
     const deadline = t0 + s.startupTimeoutMinutes * this.minuteMs;
     let last = 'no response yet';

@@ -19,6 +19,7 @@ import {
   buildAdapters,
   createSecretStore,
   EXIT_HALTED,
+  killChildrenOnExit,
   preflight,
   runUntilStopped,
   startOrchestrator,
@@ -93,6 +94,8 @@ async function main(argv: string[]): Promise<number> {
 
 async function start(configPath: string): Promise<number> {
   const { config, baseDir } = loadConfig(configPath);
+  // Issue #1: however the process ends, no child tree it started outlives it.
+  killChildrenOnExit();
   const orchestrator = await startOrchestrator(config, baseDir, { packageDir: PACKAGE_DIR, configFile: path.resolve(configPath) });
   const code = await runUntilStopped(orchestrator);
   if (code === EXIT_HALTED) {

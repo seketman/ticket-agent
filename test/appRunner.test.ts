@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { CommandAppRunner, killOnStop, probeLoopbackPort } from '../src/adapters/app/commandAppRunner.js';
 import type { AppConfig } from '../src/config/schema.js';
 import { type AppSession, AppStartError } from '../src/core/ports.js';
-import { runProcess } from '../src/core/process.js';
+import { runProcess, treeKiller } from '../src/core/process.js';
+import { ChildRegistry } from '../src/core/childRegistry.js';
 import { silentLogger } from './helpers/fixtures.js';
 
 const posixOnly = process.platform === 'win32' ? describe.skip : describe;
@@ -180,6 +181,24 @@ posixOnly('CommandAppRunner (real processes, POSIX)', () => {
     await new Promise((r) => setTimeout(r, 200));
     expect(alive(grandchild)).toBe(false);
     expect(await probeLoopbackPort(port)).toBe(false);
+  });
+
+  it('issue #1: every started process is tracked, and a shutdown stop of the registry kills the whole tree and frees the port', async () => {
+    const wt = worktree();
+    const port = await freePort();
+    const pidFile = path.join(wt, 'grandchild.pid');
+    const registry = new ChildRegistry(treeKiller());
+    const { app } = runner({ setup: [], start: [entry('api', port, { cmd: `${NODE} parent.cjs`, env: { PORT: String(port), PID_FILE: pidFile } })] }, { registry });
+    const session = await app.start(wt, { env: baseEnv });
+    sessions.push(session);
+    expect(registry.list()).toEqual([{ pid: session.processes[0]!.pid, label: 'app:api' }]);
+    const grandchild = Number(readFileSync(pidFile, 'utf8'));
+    // The agent is stopping: no session.stop(), only the registry.
+    const report = await registry.stopAll(5000);
+    expect(report).toEqual({ count: 1, stopped: 1, stillRunning: [] });
+    expect(registry.size).toBe(0);
+    expect(await until(() => !alive(grandchild))).toBe(true);
+    expect(await until(async () => !(await probeLoopbackPort(port)))).toBe(true);
   });
 
   it('reports a process that exits during the run', async () => {

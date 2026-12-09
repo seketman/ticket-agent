@@ -241,6 +241,11 @@ export interface AppProcessInfo {
   pid: number;
 }
 
+/** What `onSpawn` reports: the process, and the program spawned (the shell: cmd.exe or /bin/sh), to check a later read against. */
+export interface SpawnedAppProcess extends AppProcessInfo {
+  program?: string;
+}
+
 /** What `AppSession.stop()` found: every tree killed and every port free again, or not. */
 export interface AppStopReport {
   /** True when every process ended and every configured port is free. */
@@ -287,7 +292,7 @@ export interface AppStartOptions {
   /** Aborting (shutdown) stops everything started so far. */
   signal?: AbortSignal;
   /** Called with each process as soon as it is spawned, so its pid can be recorded. */
-  onSpawn?: (proc: AppProcessInfo) => void;
+  onSpawn?: (proc: SpawnedAppProcess) => void;
 }
 
 /**

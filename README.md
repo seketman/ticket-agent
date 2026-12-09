@@ -66,6 +66,8 @@ node dist/main.js check    # startup checks + list current new assignments; writ
 node dist/main.js start    # run the orchestrator until Ctrl+C
 ```
 
+Stopping the agent (Ctrl+C, or closing its console window) stops every process it started: model runs, test commands and the app under acceptance test, each as a whole process tree (issue #1). A second Ctrl+C, or closing the window, stops them at once instead of waiting up to 2 minutes for the step in progress. If the agent was killed outright, the next start stops an app it left running only when it can prove the process is its own; anything else still blocks with `app-port-busy`.
+
 Startup refuses to run if the config is invalid, the PAT is expired, the DevOps or `gh` identity is not the owner, or a configured field reference name doesn't exist. Logs are JSONL under `data/<owner-hash>/logs/orchestrator.jsonl` (`TICKET_AGENT_LOG_LEVEL=debug` for poll details). State is in `data/<owner-hash>/state.db`.
 
 ### Sandbox runs with the local mailbox

@@ -903,6 +903,84 @@ describe('Worker.stop', () => {
   });
 });
 
+describe('Worker.abortNow (issue #1)', () => {
+  it('ends a stop() waiting for the event in progress at once: its children are killed and the event is given back', async () => {
+    const db = openDatabase(':memory:');
+    const inbox = new Inbox(db, () => MONDAY_10, 3);
+    inbox.recordNewAssignment(workItem(41));
+    const logger = silentLogger();
+    let abortRun: (() => void) | undefined;
+    const workflow = {
+      handle: () => new Promise<void>((_resolve, reject) => (abortRun = () => reject(new Error('run aborted')))),
+      pollReplies: async () => 0,
+      ticketIdOf: () => '41',
+      blockTicket: async () => true,
+      repoSyncCount: 0,
+    };
+    let aborted = 0;
+    const worker = new Worker({
+      inbox,
+      workflow,
+      logger,
+      timezone: 'UTC',
+      runWindow: { days: ['mon', 'tue', 'wed', 'thu', 'fri'], start: '08:00', end: '19:00', holidays: [] },
+      noNewPhaseAfter: '18:30',
+      // A drain bound far longer than the test: only abortNow can end the stop in time.
+      stopTimeoutMs: 600_000,
+      abortRunning: () => {
+        aborted++;
+        abortRun?.();
+      },
+      now: () => MONDAY_10,
+    });
+    worker.start();
+    await new Promise((r) => setTimeout(r, 20));
+    const started = Date.now();
+    const stopping = worker.stop();
+    worker.abortNow();
+    await stopping;
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(aborted).toBe(1);
+    expect(logger.lines.some((l) => l.event === 'event.abandoned-at-stop')).toBe(true);
+    expect(inbox.list()[0]).toMatchObject({ attempts: 0, processedAt: null, lastError: 'abandoned at stop' });
+  });
+
+  it('called before stop() (the console is closing), stop() does not wait at all', async () => {
+    const db = openDatabase(':memory:');
+    const inbox = new Inbox(db, () => MONDAY_10, 3);
+    inbox.recordNewAssignment(workItem(42));
+    let abortRun: (() => void) | undefined;
+    let aborted = 0;
+    const worker = new Worker({
+      inbox,
+      workflow: {
+        handle: () => new Promise<void>((_resolve, reject) => (abortRun = () => reject(new Error('run aborted')))),
+        pollReplies: async () => 0,
+        ticketIdOf: () => '42',
+        blockTicket: async () => true,
+        repoSyncCount: 0,
+      },
+      logger: silentLogger(),
+      timezone: 'UTC',
+      runWindow: { days: ['mon', 'tue', 'wed', 'thu', 'fri'], start: '08:00', end: '19:00', holidays: [] },
+      noNewPhaseAfter: '18:30',
+      stopTimeoutMs: 600_000,
+      abortRunning: () => {
+        aborted++;
+        abortRun?.();
+      },
+      now: () => MONDAY_10,
+    });
+    worker.start();
+    await new Promise((r) => setTimeout(r, 20));
+    worker.abortNow();
+    const started = Date.now();
+    await worker.stop();
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(aborted).toBe(1);
+  });
+});
+
 describe('Worker.stop through runClaude', () => {
   it('an abort mid-run is not a failure: no event.failed, the attempt is given back, the run is recorded as aborted', async () => {
     const shutdown = new AbortController();

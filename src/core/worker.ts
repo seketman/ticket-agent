@@ -116,6 +116,10 @@ export class Worker {
   private stopRequested = false;
   /** Set when stop() gave up waiting and killed the running children: the event is postponed, its attempt given back. */
   private abandoning = false;
+  /** Set by abortNow(): stop() does not wait for the event in progress. */
+  private hurried = false;
+  /** Ends a stop() that is waiting for the event in progress. */
+  private hurry: (() => void) | undefined;
   /** The last reason work was paused for, so it is logged once, not every tick. */
   private pausedFor: WorkerPauseReason | null = null;
   /** The code host could not be reached; null while it can. */
@@ -149,12 +153,25 @@ export class Worker {
     this.timer = undefined;
     const inFlight = this.inFlight;
     if (!inFlight) return;
-    const timeoutMs = this.deps.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
-    if (await settlesWithin(inFlight, timeoutMs)) return;
+    const timeoutMs = this.hurried ? 0 : (this.deps.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS);
+    const hurried = new Promise<false>((resolve) => (this.hurry = () => resolve(false)));
+    const finished = await Promise.race([settlesWithin(inFlight, timeoutMs), hurried]);
+    this.hurry = undefined;
+    if (finished) return;
     this.abandoning = true;
     this.deps.logger.warn('worker.stop-timeout', { timeoutMs });
     this.deps.abortRunning?.();
     if (!(await settlesWithin(inFlight, ABORT_UNWIND_MS))) this.deps.logger.error('worker.stop-abandoned', { waitedMs: timeoutMs + ABORT_UNWIND_MS });
+  }
+
+  /**
+   * Shutdown cannot wait (the console is closing, or a second signal came):
+   * stop() — running or still to come — gives up on the event in progress at
+   * once and kills its children, as when its bound passes (issue #1).
+   */
+  abortNow(): void {
+    this.hurried = true;
+    this.hurry?.();
   }
 
   /** For the heartbeat: fixed codes and a timestamp, never ticket data. */

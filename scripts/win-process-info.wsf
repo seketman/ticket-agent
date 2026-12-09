@@ -1,0 +1,28 @@
+<?xml version="1.0" ?>
+<!--
+  Prints what Windows knows about one process, for the agent's leftover check
+  (issue #1): `cscript.exe //nologo //T:20 win-process-info.wsf <pid>`.
+  Windows Script Host and WMI only: no PowerShell (blocked by endpoint
+  protection) and no wmic (deprecated, missing on new Windows 11 builds).
+  Output, one key per line: status=running|gone, then for a running process
+  start=<CreationDate>, exe=<ExecutablePath> and cmd=<CommandLine> (empty
+  when Windows does not say, e.g. another user's process). Exit 2: bad pid.
+-->
+<job>
+  <script language="JScript">
+    var pid = WScript.Arguments.length ? parseInt(WScript.Arguments(0), 10) : NaN;
+    if (!(pid > 0) || String(pid) !== WScript.Arguments(0)) WScript.Quit(2);
+    var wmi = GetObject("winmgmts:{impersonationLevel=impersonate}!\\\\.\\root\\cimv2");
+    var found = new Enumerator(wmi.ExecQuery("SELECT CreationDate, ExecutablePath, CommandLine FROM Win32_Process WHERE ProcessId = " + pid));
+    if (found.atEnd()) {
+      WScript.Echo("status=gone");
+    } else {
+      var p = found.item();
+      var text = function (v) { return v === null || v === undefined ? "" : String(v).replace(/[\r\n]+/g, " "); };
+      WScript.Echo("status=running");
+      WScript.Echo("start=" + text(p.CreationDate));
+      WScript.Echo("exe=" + text(p.ExecutablePath));
+      WScript.Echo("cmd=" + text(p.CommandLine));
+    }
+  </script>
+</job>

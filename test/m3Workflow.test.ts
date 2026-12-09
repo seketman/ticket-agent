@@ -222,6 +222,87 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     expect(blocked.reason).toContain('api pid 4242');
   });
 
+  /** Fake OS for the leftover check: pid 4242 runs with start time `startedAt` until killed; a kill frees the port. */
+  function leftoverOs(h: Awaited<ReturnType<typeof harness>>, startedAt: () => string, commandLine = '/bin/sh -c dotnet run') {
+    const os = { alive: true, kills: [] as number[] };
+    h.smokeDeps.leftovers = {
+      inspect: async (pid) => (pid === 4242 && os.alive ? { status: 'running', info: { startedAt: startedAt(), executable: null, commandLine } } : { status: 'gone' }),
+      killTree: async (pid) => {
+        os.kills.push(pid);
+        os.alive = false;
+        h.app.busy = [];
+      },
+      worktreesDir: path.join(h.workspace, 'worktrees'),
+      stopWaitMs: 100,
+      pollMs: 10,
+    };
+    return os;
+  }
+
+  it('issue #1: records the start time at spawn; after a crash a leftover proven by it is stopped and the run goes on', async () => {
+    const h = await harness();
+    const os = leftoverOs(h, () => 'Wed Dec 9 10:11:12 2026');
+    h.app.stopReport = { ok: false, stillRunning: ['api'], busyPorts: [3000] };
+    await h.approve(20);
+    expect(h.store.get('20')!.work.app).toEqual([{ name: 'api', pid: 4242, startedAt: 'Wed Dec 9 10:11:12 2026' }]);
+    h.app.stopReport = { ok: true, stillRunning: [], busyPorts: [] };
+    h.app.busy = [3000];
+    // The next spawn gets the same pid; the fake OS says it is gone from then on.
+    h.reply(20, 'RETRY', 'block');
+    await h.drain();
+    expect(os.kills).toEqual([4242]);
+    const t = h.store.get('20')!;
+    expect(t.state).not.toBe('BLOCKED');
+    expect(t.work.app).toBeUndefined();
+    expect(h.events()).not.toContain('app.leftover-suspected');
+    expect(h.logger.lines.find((l) => l.event === 'app.leftover-stopped')!.data).toEqual({ ticketId: '20', pid: 4242, name: 'api', proof: 'start-time' });
+  });
+
+  it('issue #1: a start time is not recorded when the pid read right after the spawn is another program (implausible)', async () => {
+    const h = await harness();
+    leftoverOs(h, () => 'Wed Dec 9 10:11:12 2026', '/usr/bin/vim notes.txt');
+    h.app.stopReport = { ok: false, stillRunning: ['api'], busyPorts: [3000] };
+    await h.approve(23);
+    expect(h.store.get('23')!.work.app).toEqual([{ name: 'api', pid: 4242 }]);
+    expect(h.logger.lines.find((l) => l.event === 'app.start-time-implausible')!.data).toEqual({ ticketId: '23', pid: 4242, name: 'api' });
+  });
+
+  it('issue #1: a recorded pid now running with another start time (reused) is never killed; the busy port still blocks app-port-busy', async () => {
+    const h = await harness();
+    let start = 'Wed Dec 9 10:11:12 2026';
+    const os = leftoverOs(h, () => start);
+    h.app.stopReport = { ok: false, stillRunning: ['api'], busyPorts: [3000] };
+    await h.approve(21);
+    h.app.stopReport = { ok: true, stillRunning: [], busyPorts: [] };
+    h.app.busy = [3000];
+    start = 'Thu Dec 10 08:00:00 2026';
+    h.reply(21, 'RETRY', 'block');
+    await h.drain();
+    expect(os.kills).toEqual([]);
+    expect(h.store.get('21')!).toMatchObject({ state: 'BLOCKED', failedStep: 'app-port-busy' });
+    expect(h.events()).toContain('app.leftover-suspected');
+    expect(h.events()).not.toContain('app.leftover-stopped');
+    const blocked = h.logger.lines.filter((l) => l.event === 'ticket.blocked').at(-1)!.data as { reason: string };
+    expect(blocked.reason).toContain('api pid 4242');
+  });
+
+  it('issue #1: a recorded leftover no longer running is never killed; a port still busy blocks and says a child may hold it', async () => {
+    const h = await harness();
+    const os = leftoverOs(h, () => 'Wed Dec 9 10:11:12 2026');
+    h.app.stopReport = { ok: false, stillRunning: ['api'], busyPorts: [3000] };
+    await h.approve(22);
+    h.app.stopReport = { ok: true, stillRunning: [], busyPorts: [] };
+    h.app.busy = [3000];
+    os.alive = false;
+    h.reply(22, 'RETRY', 'block');
+    await h.drain();
+    expect(os.kills).toEqual([]);
+    expect(h.store.get('22')!).toMatchObject({ state: 'BLOCKED', failedStep: 'app-port-busy' });
+    expect(h.store.get('22')!.work.app).toEqual([{ name: 'api', pid: 4242, startedAt: 'Wed Dec 9 10:11:12 2026' }]);
+    const blocked = h.logger.lines.filter((l) => l.event === 'ticket.blocked').at(-1)!.data as { reason: string };
+    expect(blocked.reason).toContain('api pid 4242) has exited');
+  });
+
   it('an app that changes the clone blocks at once (isolation)', async () => {
     const h = await harness();
     h.app.sideEffect = (wt) => git(wt, 'update-ref', 'refs/remotes/upstream/develop', 'HEAD');
