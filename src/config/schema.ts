@@ -3,6 +3,8 @@ import { BRANCH_PATTERN } from '../adapters/git/worktrees.js';
 import { SEVERITIES } from '../core/workPhases.js';
 import { DEFAULT_LOC_EXCLUDE_PATTERNS, DEFAULT_TEST_PATH_PATTERNS } from '../core/metrics.js';
 import { dirPatternProblem } from '../core/pathUtil.js';
+import { RESULTS_FORMATS } from '../core/testResults.js';
+import { RESULTS_PLACEHOLDER, type TestCommand } from '../core/testRunner.js';
 import {
   DEFAULT_MERGE_BODY_TEMPLATE,
   DEFAULT_MERGE_SUBJECT_TEMPLATE,
@@ -391,6 +393,31 @@ const trackingIssue = z
   })
   .strict();
 
+/**
+ * Issue #2: a test command with machine-readable results. `{results}` in
+ * `run` is replaced by an empty directory the agent creates for each run and
+ * reads afterwards (e.g. `dotnet test --logger trx --results-directory {results}`).
+ */
+const resultsTestCommand = z
+  .object({
+    run: z
+      .string()
+      .min(1)
+      .refine((s) => s.includes(RESULTS_PLACEHOLDER), { message: `must contain ${RESULTS_PLACEHOLDER}, where the command writes its result files (e.g. --results-directory ${RESULTS_PLACEHOLDER})` }),
+    results: z.object({ format: z.enum(RESULTS_FORMATS) }).strict(),
+  })
+  .strict();
+
+/** A `stack.testCommands` entry: a command line (judged by its exit code) or `{ run, results }`, each variant with its own errors. */
+const testCommand = z
+  .unknown()
+  .superRefine((value, ctx) => {
+    const isObject = typeof value === 'object' && value !== null && !Array.isArray(value);
+    const res = (isObject ? resultsTestCommand : z.string().min(1, 'expected a command line or { run, results }')).safeParse(value);
+    if (!res.success) for (const issue of res.error.issues) ctx.addIssue({ code: 'custom', message: issue.message, path: issue.path });
+  })
+  .transform((value) => value as TestCommand);
+
 const timeRange = z
   .object({ start: hhmm, end: hhmm })
   .refine((r) => r.start < r.end, { message: 'start must be before end (overnight ranges are not supported)' });
@@ -500,7 +527,8 @@ export const configSchema = z
     app,
     stack: z.object({
       summary: z.string(),
-      testCommands: z.array(z.string()),
+      /** Plain strings are judged by their exit code; `{ run, results }` by new failures against the base commit (issue #2). */
+      testCommands: z.array(testCommand),
       /**
        * Globs that mark a changed file as a test file in the ticket metrics (lines of code split
        * into prod and test). `**` any path, `*` any run within one segment, `?` one character; a

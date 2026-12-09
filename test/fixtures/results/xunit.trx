@@ -1,0 +1,26 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TestRun id="1b2c" name="runner@HOST 2026-12-09 10:00:00" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Results>
+    <UnitTestResult executionId="e1" testId="t1" testName="Shop.Tests.CartTests.Adds_item" outcome="Passed" />
+    <UnitTestResult executionId="e2" testId="t2" testName="Shop.Tests.CartTests.Removes_item" outcome="Failed">
+      <Output>
+        <ErrorInfo>
+          <Message>Assert.Equal() Failure: expected &lt;1&gt; but was &lt;2&gt; &amp; more</Message>
+          <StackTrace><![CDATA[at Shop.Tests.CartTests.Removes_item() <UnitTestResult testName="Fake.InCData" outcome="Failed" />]]></StackTrace>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+    <UnitTestResult executionId="e3" testId="t3" testName="Shop.Tests.PriceTests.Rounds(value: 1.5)" outcome="Failed" />
+    <UnitTestResult executionId="e4" testId="t4" testName="Shop.Tests.PriceTests.Rounds(value: 2.5)" outcome="Passed" />
+    <UnitTestResult executionId="e5" testId="t5" testName="Shop.Tests.Slow.Skipped" outcome="NotExecuted" />
+    <!-- <UnitTestResult testName="Fake.InComment" outcome="Failed" /> -->
+    <UnitTestResult executionId="e6" testId="t6" testName="Shop.Tests.Quote&apos;s &quot;name&quot; &#233;" outcome="Error" />
+  </Results>
+  <TestDefinitions>
+    <UnitTest name="Shop.Tests.CartTests.Adds_item" id="t1"><TestMethod className="Shop.Tests.CartTests" name="Shop.Tests.CartTests.Adds_item" /></UnitTest>
+    <UnitTest name="Shop.Tests.CartTests.Removes_item" id="t2"><TestMethod className="Shop.Tests.CartTests" name="Shop.Tests.CartTests.Removes_item" /></UnitTest>
+  </TestDefinitions>
+  <ResultSummary outcome="Failed">
+    <Counters total="6" executed="5" passed="2" failed="2" error="1" timeout="0" aborted="0" />
+  </ResultSummary>
+</TestRun>

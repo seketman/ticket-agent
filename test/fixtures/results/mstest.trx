@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<TestRun id="9" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <TestDefinitions>
+    <UnitTest name="ParsesDate" storage="c:\build\shop.tests.dll" id="a1">
+      <TestMethod codeBase="c:\build\Shop.Tests.dll" className="Shop.Tests.DateTests, Shop.Tests, Version=1.0.0.0" name="ParsesDate" />
+    </UnitTest>
+    <UnitTest name="FormatsDate" id="a2">
+      <TestMethod className="Shop.Tests.DateTests" name="FormatsDate" />
+    </UnitTest>
+  </TestDefinitions>
+  <Results>
+    <UnitTestResult testId="a1" testName="ParsesDate" outcome="Failed"></UnitTestResult>
+    <UnitTestResult testId="a2" testName="FormatsDate" outcome="Passed"></UnitTestResult>
+  </Results>
+  <ResultSummary outcome="Failed">
+    <Counters total="2" executed="2" passed="1" failed="1" error="0" />
+  </ResultSummary>
+</TestRun>

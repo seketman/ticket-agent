@@ -35,7 +35,7 @@ describe('inbox', () => {
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as Array<{ name: string }>)
       .map((r) => r.name)
       .filter((n) => !n.startsWith('sqlite_'));
-    expect(tables).toEqual(['approvals', 'clone_trust', 'inbox', 'runs', 'sandbox_branches', 'sandbox_code_host_writes', 'sandbox_issues', 'sandbox_pull_requests', 'sandbox_writes', 'ticket_metrics', 'tickets', 'time_slots']);
+    expect(tables).toEqual(['approvals', 'clone_trust', 'inbox', 'runs', 'sandbox_branches', 'sandbox_code_host_writes', 'sandbox_issues', 'sandbox_pull_requests', 'sandbox_writes', 'test_baselines', 'ticket_metrics', 'tickets', 'time_slots']);
   });
 
   it('dedupes assignments by source id and creates one NEW ticket', () => {
@@ -51,6 +51,18 @@ describe('inbox', () => {
       { id: '42', title: 'Item 42', state: 'NEW' },
       { id: '43', title: 'Item 43', state: 'NEW' },
     ]);
+  });
+
+  it('a handler that outlives its lease still completes its event: only an idle worker claims (issue #2, long test runs)', () => {
+    // The single worker claims only between events, so a review whose tests (HEAD, base, retry) run past the
+    // 30-minute lease is never handed out a second time while it runs; its claim is still the latest one.
+    let now = new Date('2026-01-05T10:00:00Z');
+    const inbox = new Inbox(open(), () => now);
+    inbox.recordNewAssignment(workItem(1));
+    const claim = inbox.claimNext()!;
+    now = new Date(now.getTime() + 3 * 3600_000);
+    expect(inbox.complete(claim)).toBe(true);
+    expect(inbox.claimNext()).toBeNull();
   });
 
   it('hands events out oldest first, once per lease, until completed', () => {

@@ -73,7 +73,9 @@ export function findPlaceholders(raw: unknown): string[] {
     problems.push('codeHost.git.protectedRemotes: still contains placeholders; list the real remote names in config.local.json');
   }
   const tests = getPath(raw, ['stack', 'testCommands']);
-  if (Array.isArray(tests) && tests.some((t) => typeof t === 'string' && PLACEHOLDER.test(t))) {
+  // A plain command line, or the `run` of a command with results (issue #2).
+  const testLine = (t: unknown) => (typeof t === 'string' ? t : t !== null && typeof t === 'object' ? (t as { run?: unknown }).run : undefined);
+  if (Array.isArray(tests) && tests.map(testLine).some((line) => typeof line === 'string' && PLACEHOLDER.test(line))) {
     problems.push('stack.testCommands: still contains placeholders; list the real commands (or none) in config.local.json');
   }
   // M3: every string under `app` is read by the app runner or the smoke run.

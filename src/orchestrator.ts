@@ -17,7 +17,9 @@ import { checkGuard, credentialPaths, guardCommand, modelEnvironment, runClaude,
 import { CommandAppRunner } from './adapters/app/commandAppRunner.js';
 import { isInside, safeId, segmentMatcher, splitDirPattern } from './core/pathUtil.js';
 import { AgentClone } from './adapters/git/agentClone.js';
+import { BaselineWorktree } from './adapters/git/baselineWorktree.js';
 import { TicketWorktrees } from './adapters/git/worktrees.js';
+import { DbBaselineCache } from './core/testBaseline.js';
 import { runTestCommands } from './core/testRunner.js';
 import { assertNoApiKey, ClaudeAuthMonitor, type ClaudeAuthStatus } from './core/claudeAuth.js';
 import { Worker } from './core/worker.js';
@@ -388,6 +390,15 @@ export function buildWorker({
   const worktrees = ticketWorktrees(config, paths, baseRun, logger);
   // Layer 2 of the push block: model runs and the tests they wrote get no credentials and no credential helper.
   const modelEnv = modelEnvironment(childEnv(secretRefs(config)));
+  // Issue #2: scratch worktrees where test commands with results run on the base commit (".baseline-*" is no ticket's
+  // folder name), git without credentials or system attributes; their results are kept in the state database.
+  const baselineGitEnv = { ...modelEnv, GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1' };
+  const baselineWorktree = new BaselineWorktree(
+    (command, args, options = {}) => baseRun(command, args, { ...options, env: baselineGitEnv }),
+    { cloneDir: paths.clone, worktreesDir: paths.worktrees, workspaceRoot: paths.workspace },
+    logger,
+  );
+  const baselineCache = new DbBaselineCache(db);
   const guard: RunGuard = {
     // The node running the orchestrator runs the hook: no PATH lookup.
     command: guardCommand(process.execPath, GUARD_HOOK_SCRIPT),
@@ -434,7 +445,16 @@ export function buildWorker({
     prepareRepo: async (): Promise<PreparedRepo> => ({ cwd: paths.clone, base: `${remote}/${baseBranch}`, commit: await clone.syncToBase() }),
     work: {
       worktrees,
-      runTests: (cwd) => runTestCommands(baseRun, config.stack.testCommands, { cwd, env: modelEnv, timeoutMs: config.workflow.testTimeoutMinutes * MINUTE_MS }),
+      // Issue #2: commands with results are compared with the base commit, run in a scratch worktree and cached.
+      runTests: (cwd, baseCommit) =>
+        runTestCommands(baseRun, config.stack.testCommands, {
+          cwd,
+          env: modelEnv,
+          timeoutMs: config.workflow.testTimeoutMinutes * MINUTE_MS,
+          resultsRoot: path.join(paths.workspace, 'test-results'),
+          baseline: { baseCommit, worktree: baselineWorktree, cache: baselineCache },
+          logger,
+        }),
       checkGuard: () => checkGuard(baseRun, process.execPath, GUARD_HOOK_SCRIPT, modelEnv, paths.workspace),
       // M3: the app runs model-written code, so it gets the model environment; shutdown stops it.
       smoke: {

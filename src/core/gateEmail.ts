@@ -1,6 +1,6 @@
 import { escapeHtml } from './html.js';
 import type { Analysis } from './analyze.js';
-import type { ReviewRecord } from '../storage/ticketStore.js';
+import type { ReviewRecord, TestRun } from '../storage/ticketStore.js';
 import type { OutgoingMail } from './ports.js';
 import type { SmokeRecord } from './smoke.js';
 import { gateToken, type Keyword, RETRY_BASE_WORD, RETRY_UNVERIFIED_WORD } from './replies.js';
@@ -113,6 +113,42 @@ export interface WorkSummaryInput {
   screenshotsSkipped: number;
 }
 
+/** Most test ids listed per list in the email. */
+export const EMAIL_TEST_IDS = 20;
+
+function idList(ids: readonly string[], total: number): string {
+  const shown = ids.slice(0, EMAIL_TEST_IDS);
+  const more = total - shown.length;
+  return `<ul>${shown.map((id) => `<li><code>${escapeHtml(id)}</code></li>`).join('')}${more > 0 ? `<li>and ${more} more</li>` : ''}</ul>`;
+}
+
+/**
+ * One test command in the Tests section. Issue #2: a command compared with
+ * the base shows its new failures and the tests the ticket fixed, and the
+ * failures already on the base as a count only.
+ */
+function testItem(t: TestRun): string {
+  const e = escapeHtml;
+  const head = `<code>${e(t.command)}</code>: ${t.passed ? 'passed' : t.timedOut ? 'failed (timed out)' : 'failed'}`;
+  const c = t.comparison;
+  if (c) {
+    return [
+      `<li>${head}`,
+      ` — ${c.newFailureCount ? `<strong>${c.newFailureCount} new failing test(s)</strong>` : 'no new failing test'} against the base <code>${e(c.baseCommit.slice(0, 12))}</code>; ${c.preExisting} pre-existing failure(s) on the base.`,
+      c.newFailureCount ? `<br>New failures:${idList(c.newFailures, c.newFailureCount)}` : '',
+      c.fixedCount ? `<br>Fixed by this ticket:${idList(c.fixed, c.fixedCount)}` : '',
+      c.flaky.length ? `<br>Failed once, passed on the retry (not counted): ${c.flaky.slice(0, EMAIL_TEST_IDS).map((id) => `<code>${e(id)}</code>`).join(', ')}` : '',
+      '</li>',
+    ].join('');
+  }
+  return `<li>${head}${t.fallback ? ` — judged by the exit code (${e(t.fallback.detail)})` : ''}</li>`;
+}
+
+/** The Tests section's content: one item per test command. */
+export function testsHtml(tests: readonly TestRun[]): string {
+  return tests.length ? `<ul>${tests.map(testItem).join('')}</ul>` : '<p><em>No test commands are configured.</em></p>';
+}
+
 /**
  * The smoke result (per criterion with evidence, the criteria to check by
  * hand, the screenshots), the commits, the review and the tests: the content
@@ -134,9 +170,7 @@ function workSummarySections(input: WorkSummaryInput): string[] {
         .map((s) => `<li><a href="file:///${e(`${shotsDir}/${s.file}`.replace(/^\/+/, ''))}">${e(s.file)}</a>${s.criterionId ? ` (${e(s.criterionId)})` : ''}: ${e(s.caption)}</li>`)
         .join('')}</ul>`
     : '<p><em>No screenshot was kept.</em></p>';
-  const tests = review.tests.length
-    ? `<ul>${review.tests.map((t) => `<li><code>${e(t.command)}</code>: ${t.passed ? 'passed' : 'failed'}</li>`).join('')}</ul>`
-    : '<p><em>No test commands are configured.</em></p>';
+  const tests = testsHtml(review.tests);
   return [
     `<p>Branch <code>${e(input.branch)}</code> at <code>${e(input.head.slice(0, 12))}</code>, from ${e(input.base)}, in <code>${e(input.worktree)}</code>.</p>`,
     accepted

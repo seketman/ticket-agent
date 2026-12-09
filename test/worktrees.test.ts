@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AgentClone } from '../src/adapters/git/agentClone.js';
+import { BaselineWorktree } from '../src/adapters/git/baselineWorktree.js';
 import { BRANCH_PATTERN, branchName, slugify, TicketWorktrees } from '../src/adapters/git/worktrees.js';
 import { runProcess } from '../src/core/process.js';
 import { silentLogger } from './helpers/fixtures.js';
@@ -361,5 +362,48 @@ describe('mergeBase (RETRY base)', () => {
     const res = await s.wt.mergeBase(dir, 'reqs/3_x', next, 'm', who);
     expect(res).toMatchObject({ status: 'failed', error: expect.stringContaining('generated.txt') });
     expect(git(dir, 'rev-parse', 'HEAD')).toBe(old);
+  });
+});
+
+describe('baseline worktree (issue #2)', () => {
+  it('adds a fresh detached worktree at the base commit without touching the clone refs, removes it, and sweeps leftovers', async () => {
+    const s = await setup();
+    const worktreesDir = path.join(s.workspace, 'worktrees');
+    const ticketDir = await s.wt.ensure('7', 'reqs/7', s.base);
+    commit(ticketDir, 'change.txt');
+    const before = await s.wt.snapshot();
+    const bw = new BaselineWorktree(runProcess, { cloneDir: s.cloneDir, worktreesDir, workspaceRoot: s.workspace }, s.logger);
+    const dir = await bw.add(s.base);
+    expect(path.basename(dir)).toMatch(/^\.baseline-[0-9a-f]{8}$/);
+    expect(path.dirname(dir)).toBe(worktreesDir);
+    expect(git(dir, 'rev-parse', 'HEAD')).toBe(s.base);
+    expect(git(dir, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('HEAD');
+    expect(existsSync(path.join(dir, 'change.txt'))).toBe(false);
+    expect((await s.wt.isolation(before, 'reqs/7')).problems).toEqual([]);
+    // A leftover (an interrupted run, a folder Windows kept locked) is swept by the next add; the new one has another name.
+    writeFileSync(path.join(dir, 'leftover.txt'), 'x');
+    const next = await bw.add(s.base);
+    expect(next).not.toBe(dir);
+    expect(existsSync(dir)).toBe(false);
+    await bw.remove(next);
+    expect(existsSync(next)).toBe(false);
+    expect(git(s.cloneDir, 'worktree', 'list')).not.toContain('.baseline-');
+    expect((await s.wt.isolation(before, 'reqs/7')).problems).toEqual([]);
+    // Never removes anything but its own scratch folders.
+    await bw.remove(ticketDir);
+    expect(existsSync(ticketDir)).toBe(true);
+  });
+
+  it('refuses the checkout while the clone has attributes or config that would run programs', async () => {
+    const s = await setup();
+    const worktreesDir = path.join(s.workspace, 'worktrees');
+    const bw = new BaselineWorktree(runProcess, { cloneDir: s.cloneDir, worktreesDir, workspaceRoot: s.workspace }, s.logger);
+    git(s.cloneDir, 'config', '--local', 'filter.evil.smudge', 'touch pwned');
+    await expect(bw.add(s.base)).rejects.toThrow(/local config that runs programs \(1 key\(s\)/);
+    git(s.cloneDir, 'config', '--local', '--unset', 'filter.evil.smudge');
+    mkdirSync(path.join(s.cloneDir, '.git', 'info'), { recursive: true });
+    writeFileSync(path.join(s.cloneDir, '.git', 'info', 'attributes'), '* filter=evil\n');
+    await expect(bw.add(s.base)).rejects.toThrow(/info\/attributes/);
+    expect(existsSync(worktreesDir) ? readdirSync(worktreesDir).filter((n) => n.startsWith('.baseline-')) : []).toEqual([]);
   });
 });

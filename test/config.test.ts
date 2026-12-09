@@ -264,6 +264,40 @@ describe('M2 config', () => {
   });
 });
 
+describe('stack.testCommands with results (issue #2)', () => {
+  it('accepts plain strings and { run, results } next to each other', () => {
+    const raw = validRawConfig();
+    raw.stack.testCommands = ['npm run lint', { run: 'dotnet test --logger trx --results-directory {results}', results: { format: 'trx' } }];
+    expect(parseConfig(raw).stack.testCommands).toEqual(raw.stack.testCommands);
+  });
+
+  it('explains each mistake at its own path', () => {
+    const raw = validRawConfig();
+    raw.stack.testCommands = [
+      { run: 'dotnet test', results: { format: 'trx' } },
+      { run: 'x {results}', results: { format: 'xml' } },
+      { run: 'x {results}' },
+      { run: 'x {results}', results: { format: 'junit', path: 'out' } },
+      5,
+      '',
+    ];
+    expect(problemsOf(raw)).toEqual([
+      expect.stringMatching(/^stack\.testCommands\.0\.run: must contain \{results\}/),
+      expect.stringMatching(/^stack\.testCommands\.1\.results\.format: /),
+      expect.stringMatching(/^stack\.testCommands\.2\.results: /),
+      expect.stringMatching(/^stack\.testCommands\.3\.results: Unrecognized key/),
+      expect.stringMatching(/^stack\.testCommands\.4: /),
+      expect.stringMatching(/^stack\.testCommands\.5: expected a command line/),
+    ]);
+  });
+
+  it('finds placeholders in the run of a command with results', () => {
+    const raw = validRawConfig();
+    raw.stack.testCommands = [{ run: '<test command> {results}', results: { format: 'trx' } }];
+    expect(problemsOf(raw)).toEqual([expect.stringMatching(/^stack\.testCommands: still contains placeholders/)]);
+  });
+});
+
 describe('M3 app config', () => {
   const withApp = (mutate: (app: any) => void) => {
     const raw = validRawConfig();

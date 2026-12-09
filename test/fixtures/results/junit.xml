@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE testsuites [ <!ENTITY boom "never expanded"> ]>
+<testsuites name="jest tests" tests="5" failures="1" errors="1">
+  <testsuite name="cart" tests="5">
+    <testcase classname="cart adds" name="an item" time="0.01" />
+    <testcase classname="cart removes" name="an item" time="0.02">
+      <failure message="expected 1 &gt; 2"><![CDATA[Error: <testcase classname="fake" name="in cdata"/>]]></failure>
+    </testcase>
+    <testcase classname="cart" name="throws" time="0"><error message="TypeError" /></testcase>
+    <testcase classname="cart" name="later" time="0"><skipped /></testcase>
+    <testcase name="no class &amp; name" time="0"><system-out>ok</system-out></testcase>
+  </testsuite>
+</testsuites>

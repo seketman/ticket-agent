@@ -105,7 +105,7 @@ export interface Worktrees {
 export interface WorkDeps {
   worktrees: Worktrees;
   /** Runs `stack.testCommands` in a worktree (orchestrator, not model). */
-  runTests: (cwd: string) => Promise<TestRun[]>;
+  runTests: (cwd: string, baseCommit: string) => Promise<TestRun[]>;
   /** Proves the guard hook denies before a shell run (see checkGuard in claude.ts); throws otherwise. */
   checkGuard: () => Promise<void>;
   /** M3: the smoke phase. Absent: smoke events are logged and dropped, and tickets wait in SMOKE_TESTING. */
@@ -892,11 +892,11 @@ export class TicketWorkflow {
    * the clone must match its trusted state before, and nothing outside the
    * worktree may change during them, the ticket branch included.
    */
-  private async checkedTests(ticket: TicketRow, work: WorkDeps, at: { dir: string; branch: string }, head: string): Promise<{ tests: TestRun[]; removed: string[] }> {
+  private async checkedTests(ticket: TicketRow, work: WorkDeps, at: { dir: string; branch: string; baseCommit: string }, head: string): Promise<{ tests: TestRun[]; removed: string[] }> {
     const trusted = await this.trustedState(ticket, work, at.branch, 'before the test commands');
     let tests: TestRun[];
     try {
-      tests = await work.runTests(at.dir);
+      tests = await work.runTests(at.dir, at.baseCommit);
     } catch (err) {
       throw new PhaseError(`Could not run the test commands: ${excerpt(err instanceof Error ? err.message : String(err))}`, 'review');
     }

@@ -61,6 +61,39 @@ export interface TestRun {
   durationMs: number;
   /** Tail of stdout+stderr, redacted. */
   output: string;
+  /**
+   * Issue #2, a command with `results`: its failing tests compared with the
+   * same command on the base commit. `passed` is then "no new failure".
+   */
+  comparison?: TestComparison;
+  /** Issue #2: the command has `results`, but the verdict came from the exit code, and why. */
+  fallback?: TestFallback;
+}
+
+/** The failing tests of a command at HEAD against the base commit. Id lists are capped; the counts are not. */
+export interface TestComparison {
+  baseCommit: string;
+  /** Failing at HEAD (on the retry too) and not on the base. */
+  newFailures: string[];
+  newFailureCount: number;
+  /** Failing on HEAD's first run, not on the retry: not counted as new failures. */
+  flaky: string[];
+  /** Failing on the base and passing at HEAD. */
+  fixed: string[];
+  fixedCount: number;
+  /** Failing at HEAD and on the base: expected, reported as a count only. */
+  preExisting: number;
+}
+
+export interface TestFallback {
+  /**
+   * results-unparsed: no result file, or one that does not parse; baseline-unavailable: the base run
+   * gave no results; exit-without-failures: a non-zero exit with no failing test in the results (a build
+   * error); results-inconsistent: the results disagree with their own summary counts; results-incomplete:
+   * tests passing on the base are missing from the results (a crashed test host, a forged file).
+   */
+  reason: 'results-unparsed' | 'baseline-unavailable' | 'exit-without-failures' | 'results-inconsistent' | 'results-incomplete';
+  detail: string;
 }
 
 export interface ReviewFinding {

@@ -175,6 +175,17 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE approvals ADD COLUMN questions TEXT;   -- JSON string[]: the open questions an estimate gate asked, in order
   `,
+  // Issue #2: the tests one test command fails and passes on one base commit, so a ticket's run is judged by new failures.
+  `
+  CREATE TABLE test_baselines (
+    base_commit  TEXT NOT NULL,
+    command      TEXT NOT NULL,
+    failed       TEXT NOT NULL,   -- JSON string[]
+    passed       TEXT NOT NULL,   -- JSON string[]
+    recorded_at  TEXT NOT NULL,
+    PRIMARY KEY (base_commit, command)
+  );
+  `,
 ];
 
 export function openDatabase(file: string): DatabaseSync {
