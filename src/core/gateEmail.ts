@@ -3,7 +3,7 @@ import type { Analysis } from './analyze.js';
 import type { ReviewRecord } from '../storage/ticketStore.js';
 import type { OutgoingMail } from './ports.js';
 import type { SmokeRecord } from './smoke.js';
-import { gateToken, type Keyword } from './replies.js';
+import { gateToken, type Keyword, RETRY_BASE_WORD } from './replies.js';
 import { HOUR_MS } from './time.js';
 
 export interface Gate1Input {
@@ -65,6 +65,8 @@ export interface BlockEmailInput {
   reason: string;
   nonce: string;
   keywords: Array<Record<Keyword, string>>;
+  /** Set when `RETRY base` is accepted for this ticket (it has a branch and is not merging): the base branch it would merge. */
+  retryBase?: { baseBranch: string };
 }
 
 export function blockSubject(prefix: string, id: string, title: string, nonce: string): string {
@@ -79,6 +81,11 @@ export function blockEmail(input: BlockEmailInput): OutgoingMail {
     `<pre>${escapeHtml(input.reason)}</pre>`,
     '<hr>',
     `<p>Fix the cause, then reply with ${words} on the first line to run the failed step again.</p>`,
+    ...(input.retryBase
+      ? [
+          `<p>Or reply ${input.keywords.map((k) => `«${k.retry} ${RETRY_BASE_WORD}»`).join(' / ')} to merge the latest ${escapeHtml(input.retryBase.baseBranch)} into the branch first (no rebase, no force-push), then review and acceptance-test it again; use it when the failure comes from the base branch, not from this ticket.</p>`,
+        ]
+      : []),
   ].join('\n');
   return { subject: blockSubject(input.subjectPrefix, input.ticket.id, input.ticket.title, input.nonce), body };
 }

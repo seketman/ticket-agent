@@ -12,7 +12,7 @@ import type { z } from 'zod';
 import { GATE_REPLY, type Inbox, type InboxEvent, NEW_ASSIGNMENT, PHASE } from '../storage/inbox.js';
 import { type ReviewRecord, TERMINAL_STATES, type TestRun, type TicketRow, type TicketState, type TicketStore, type WorkState } from '../storage/ticketStore.js';
 import { branchName, configKeysChanged } from '../adapters/git/worktrees.js';
-import type { VerifyResult, WorkSnapshot } from '../adapters/git/worktrees.js';
+import type { BaseMergeResult, VerifyResult, WorkSnapshot } from '../adapters/git/worktrees.js';
 import { MINUTE_MS } from './time.js';
 import { unisolatedShellState } from './unisolatedShell.js';
 import { type Analysis, type AnalyzeContext, analysisSchema, analyzePrompt, analyzeRequest, analyzeWithAnswersPrompt, reanalyzePrompt } from './analyze.js';
@@ -65,7 +65,7 @@ import {
   WorkItemSummary,
   WorkItemWriter,
 } from './ports.js';
-import { type Keyword, keywordsFor, parseReply, validateReply } from './replies.js';
+import { type Keyword, keywordsFor, parseReply, RETRY_BASE_WORD, validateReply } from './replies.js';
 
 /** Where an analysis runs: the agent's clone brought to the base branch. */
 export interface PreparedRepo {
@@ -95,6 +95,8 @@ export interface Worktrees {
   snapshot(): Promise<WorkSnapshot>;
   isolation(trusted: WorkSnapshot, ownBranch: string | null): Promise<{ current: WorkSnapshot; problems: string[] }>;
   verify(dir: string, branch: string, baseCommit: string, trusted: WorkSnapshot, mustMoveFrom: string | null): Promise<VerifyResult>;
+  /** `RETRY base`: merges a base commit into the ticket branch (see TicketWorktrees.mergeBase). */
+  mergeBase(dir: string, branch: string, base: string, message: string, committer: { name: string; email: string }): Promise<BaseMergeResult>;
 }
 
 /** What the work phases (M2: implement, review, fix; M3: smoke) need besides the M1 dependencies. */
@@ -161,6 +163,9 @@ const RESYNC_STEPS: ReadonlySet<string> = new Set([ISOLATION_STEP, ORPHAN_STEP, 
 const INSPECT_CLONE =
   "Inspect the agent's clone (workspace/<owner-hash>/clone: `git config --local --list`, `git for-each-ref`, `git status`), restore what changed, then reply RETRY. Before the next run the clone is synced and compared with its last trusted state again; any difference keeps the ticket blocked.";
 
+/** The step of a git failure during `RETRY base`: retried like any failed event, or blocked again at once when the merge itself was refused. */
+const BASE_UPDATE_STEP = 'base-update';
+
 /** Why a ticket whose branch disappeared with a re-created clone is blocked. */
 export const BRANCH_LOST =
   'The ticket branch was lost when the clone was re-created; RETRY starts the implementation again from the current base.';
@@ -176,6 +181,15 @@ export function unisolatedShellExpired(until: string): string {
 
 /** The step of a block raised when reviews keep finding problems; RETRY gives the ticket a fresh budget of rounds. */
 export const REVIEW_LIMIT_STEP = 'review-limit';
+
+/** The step of a block raised when `RETRY base` met a conflict merging the latest base branch into the ticket branch (merge aborted). */
+export const BASE_UPDATE_CONFLICT_STEP = 'base-update-conflict';
+/** Conflicted paths listed in a base-update-conflict block (and its log line). */
+const MAX_CONFLICT_PATHS = 20;
+/** Longest base-update-conflict reason: room for the instructions and the listed paths (other block reasons keep the default excerpt). */
+const CONFLICT_REASON_CHARS = 4_000;
+/** Author and committer name of the merge commit `RETRY base` makes (the email is owner.email): the orchestrator's, never a person's. */
+export const BASE_MERGE_COMMITTER = 'Ticket Agent';
 
 /** M3: the step of a block raised when smoke tests keep failing; RETRY gives the ticket a fresh budget of fix cycles. */
 export const SMOKE_LIMIT_STEP = 'smoke-limit';
@@ -243,6 +257,11 @@ export interface GateReplyPayload {
  * not as a failure of the event: see Worker.
  */
 export const SYNC_REPO_STEP = 'sync-repo';
+
+/** The steps a blocked ticket was blocked at: its failed step, and the one before a `RETRY base` blocked it again. */
+function blockSteps(ticket: TicketRow): Set<string> {
+  return new Set([ticket.failedStep, ticket.work.blockedStepBeforeBaseUpdate].filter((s): s is string => !!s));
+}
 
 /** One line on a review for a block reason: counts by severity and failing tests. */
 function reviewSummaryText(review: ReviewRecord, threshold: string): string {
@@ -413,7 +432,7 @@ export class TicketWorkflow {
         await this.tellOwner(ticket, `Reply not understood: ${parsed.kind === 'invalid' ? parsed.reason : parsed.kind}. The ticket is still blocked; reply RETRY.`);
         return;
       }
-      return this.retryBlocked(ticket, payload.nonce);
+      return parsed.base ? this.retryWithBase(ticket, payload.nonce) : this.retryBlocked(ticket, payload.nonce);
     }
     if (gate.gate === 'merge') return this.mergeFlow.onMergeGateReply(ticket, payload, keywords);
     if (gate.gate !== 'estimate') {
@@ -1505,6 +1524,7 @@ export class TicketWorkflow {
       reason: known?.reason ?? 'See the agent log for details.',
       nonce,
       keywords: this.ownerKeywords(),
+      ...(this.retryBaseRefusal(ticket) === null ? { retryBase: { baseBranch: config.codeHost.git.baseBranch } } : {}),
     });
     try {
       const sent = await mailbox.sendToOwner(mail);
@@ -1531,17 +1551,21 @@ export class TicketWorkflow {
     const event = branchLost
       ? { kind: PHASE, payload: { ticketId: ticket.id, phase: 'implement' } satisfies PhasePayload }
       : (ticket.failedEvent ?? { kind: NEW_ASSIGNMENT, payload: { id: Number(ticket.id), title: ticket.title } });
+    // The step it was blocked at, and the one before a `RETRY base` blocked it again (a conflict): both steps' side effects apply.
+    const steps = blockSteps(ticket);
     transaction(this.deps.db, () => {
       store.consumeGate(nonce, { kind: 'retry' });
-      if (ticket.failedStep === REVIEW_LIMIT_STEP) store.resetReviewRounds(ticket.id);
-      if (ticket.failedStep === SMOKE_LIMIT_STEP) store.resetFixCycles(ticket.id);
-      if (ticket.failedStep === OWNER_CHANGES_LIMIT_STEP) {
+      if (steps.has(REVIEW_LIMIT_STEP)) store.resetReviewRounds(ticket.id);
+      if (steps.has(SMOKE_LIMIT_STEP)) store.resetFixCycles(ticket.id);
+      const w: WorkState = { ...ticket.work, blockedStepBeforeBaseUpdate: undefined };
+      if (steps.has(OWNER_CHANGES_LIMIT_STEP)) {
         // The replayed CHANGES reply is applied even with workflow.maxOwnerChanges = 0; the count starts again.
         store.resetOwnerChanges(ticket.id);
-        store.saveWork(ticket.id, { ...ticket.work, ownerChangeWaived: true });
+        w.ownerChangeWaived = true;
       }
       // The clone may have been tampered with or left mid-write: synced and checked again before the next shell run.
-      if (ticket.failedStep && RESYNC_STEPS.has(ticket.failedStep)) store.saveWork(ticket.id, { ...ticket.work, resync: true });
+      if ([...steps].some((s) => RESYNC_STEPS.has(s))) w.resync = true;
+      store.saveWork(ticket.id, w);
       store.unblock(ticket.id);
       if (branchLost) {
         // The branch went with the old clone: implement again from the current base, on a new branch.
@@ -1562,6 +1586,185 @@ export class TicketWorkflow {
       inbox.recordRetry(`${ticket.id}:${nonce}`, event.kind, event.payload);
     });
     logger.info('ticket.retry', { ticketId: ticket.id, step: ticket.failedStep, state: ticket.previousState });
+  }
+
+  /**
+   * Why `RETRY base` cannot be applied to this blocked ticket, or null when it
+   * can: it needs the work phases, a ticket branch that still exists, and a
+   * ticket that was not blocked while merging (the merge may already be done).
+   * A sandbox-carryover block, a change request of the owner's that waits to
+   * be applied (an owner-changes-limit block, or a block during that fix) and
+   * an implementation that never finished take a plain RETRY first.
+   */
+  private retryBaseRefusal(ticket: TicketRow): string | null {
+    if (!this.deps.work) return 'the work phases are not available';
+    if (!ticket.branch || !ticket.baseCommit) return 'the ticket has no branch yet';
+    if (ticket.work.branchLost) return 'the ticket branch was lost when the clone was re-created';
+    if (ticket.previousState === 'MERGING') return 'the ticket was blocked while merging, and the merge may already be done';
+    if (!ticket.previousState || TERMINAL_STATES.has(ticket.previousState)) return 'the ticket is not in a work state';
+    const sandboxOnly = !this.deps.config.sandbox && CARRYOVER_STATES.has(ticket.previousState) && hasSandboxOnlyProgress(ticket);
+    if (ticket.failedStep === SANDBOX_CARRYOVER_STEP || sandboxOnly) return 'its sandbox progress must be redone for real first';
+    // Blocked during the fix of an owner's CHANGES (or at its limit): RETRY applies the request; RETRY base would drop it.
+    if (blockSteps(ticket).has(OWNER_CHANGES_LIMIT_STEP) || (ticket.work.fixSource === 'owner' && !ticket.work.fixedHead)) {
+      return 'a change request is waiting, and RETRY applies it';
+    }
+    // With no verified implementation, a merge commit would count as the implement run's work: implement first.
+    if (!ticket.work.implementedHead) return 'the implementation never finished; reply RETRY first';
+    return null;
+  }
+
+  /**
+   * `RETRY base` (owner decision v0.14): the base branch moved on (e.g. a fix
+   * of a broken build landed) and the ticket's branch should have it. The
+   * orchestrator, never a model, syncs its clone to the current
+   * `<remote>/<baseBranch>` through the trusted sync, checks the clone
+   * against its trusted state, and merges that commit into the ticket branch
+   * (`--no-ff`, never a rebase or a force-push, so the old HEAD and anything
+   * pushed before stay ancestors). Already contained: a plain RETRY. A
+   * conflict is aborted and blocks again (base-update-conflict, the paths
+   * listed). Merged: the new base is recorded, the ticket branch's ref goes
+   * into the trusted state, review and acceptance-test records of the old
+   * HEAD are dropped, the review rounds and fix cycles start again, and the
+   * ticket goes to REVIEWING with the review enqueued.
+   */
+  private async retryWithBase(ticket: TicketRow, nonce: string): Promise<void> {
+    const { store, config, logger } = this.deps;
+    if (ticket.state !== 'BLOCKED') {
+      await this.tellOwner(ticket, `The ticket is ${ticket.state}, not blocked, so RETRY ${RETRY_BASE_WORD} was not applied.`);
+      return;
+    }
+    const refusal = this.retryBaseRefusal(ticket);
+    if (refusal) {
+      await this.tellOwner(ticket, `RETRY ${RETRY_BASE_WORD} was not applied: ${refusal}. The ticket is still blocked; reply RETRY to run the failed step again.`);
+      return;
+    }
+    const work = this.deps.work!;
+    const branch = ticket.branch!;
+    const oldBase = ticket.baseCommit!;
+    const baseName = `${config.codeHost.git.remote}/${config.codeHost.git.baseBranch}`;
+    logger.info('base.update-started', { ticketId: ticket.id, branch, oldBase });
+    let newBase: string;
+    let mergeCommit: string;
+    let mergeMs: number | null = null;
+    try {
+      newBase = (await this.syncClone()).commit;
+      // The branch is recorded, so the detail is not read (no title is needed for its name).
+      const at = await this.worktreeFor(ticket, (ticket.detail ?? { title: ticket.title }) as WorkItemDetail, work);
+      await this.trustedState(ticket, work, branch, 'before the base update');
+      if (await this.gitStep(() => work.worktrees.isAncestor(at.dir, newBase, oldBase), BASE_UPDATE_STEP)) {
+        logger.info('base.up-to-date', { ticketId: ticket.id, branch, base: newBase });
+        return this.retryBlocked(ticket, nonce);
+      }
+      const head = await this.gitStep(() => work.worktrees.head(at.dir), BASE_UPDATE_STEP);
+      if (await this.gitStep(() => work.worktrees.isAncestor(at.dir, newBase, head), BASE_UPDATE_STEP)) {
+        // A replay after the merge commit was made (or the owner merged it by hand): only the bookkeeping is left.
+        mergeCommit = head;
+      } else {
+        const started = Date.now();
+        const result = await this.gitStep(
+          () =>
+            work.worktrees.mergeBase(at.dir, branch, newBase, `Merge ${baseName} (${newBase.slice(0, 12)}) into ${branch}`, {
+              name: BASE_MERGE_COMMITTER,
+              email: config.owner.email,
+            }),
+          BASE_UPDATE_STEP,
+        );
+        mergeMs = Date.now() - started;
+        if (result.status === 'dirty') {
+          logger.warn('base.update-dirty', { ticketId: ticket.id, branch, files: result.files.slice(0, MAX_CONFLICT_PATHS) });
+          await this.tellOwner(
+            ticket,
+            `RETRY ${RETRY_BASE_WORD} was not applied: the worktree ${at.dir} has uncommitted changes to tracked files (${excerpt(result.files.slice(0, MAX_CONFLICT_PATHS).join(', '))}). Nothing was merged; the ticket is still blocked.`,
+          );
+          return;
+        }
+        if (result.status === 'conflict') {
+          const listed = result.paths.slice(0, MAX_CONFLICT_PATHS);
+          const more = result.paths.length - listed.length;
+          logger.warn('base.update-conflict', { ticketId: ticket.id, branch, oldBase, newBase, count: result.paths.length, paths: listed });
+          return this.reblock(
+            ticket,
+            nonce,
+            BASE_UPDATE_CONFLICT_STEP,
+            `Merging ${baseName} (${newBase.slice(0, 12)}) into ${branch} conflicts. The merge was aborted: nothing changed. Merge it by hand in the worktree ${at.dir} and commit, then reply RETRY ${RETRY_BASE_WORD} to record the new base and review the branch again; or reply RETRY to continue on the old base. Conflicted paths (${result.paths.length}): ${listed.join(', ')}${more > 0 ? ` and ${more} more` : ''}.`,
+            CONFLICT_REASON_CHARS,
+          );
+        }
+        if (result.status === 'failed') {
+          // Untracked files in the way, a lock, a path too long: the same merge would fail again, so the owner decides.
+          logger.warn('base.update-failed', { ticketId: ticket.id, branch, newBase, error: result.error });
+          return this.reblock(
+            ticket,
+            nonce,
+            BASE_UPDATE_STEP,
+            `Merging ${baseName} (${newBase.slice(0, 12)}) into ${branch} failed, and was aborted: nothing changed. Fix the cause in the worktree ${at.dir}, then reply RETRY ${RETRY_BASE_WORD} again; or reply RETRY to continue on the old base. ${result.error}`,
+          );
+        }
+        mergeCommit = result.head;
+      }
+    } catch (err) {
+      // A check that needs the owner (isolation, a lost branch): blocked again with its own reason; the rest is retried.
+      if (err instanceof PhaseError && err.blockNow) return this.reblock(ticket, nonce, err.step, err.message);
+      throw err;
+    }
+    // The orchestrator moved the ticket branch: its new head joins the trusted state, as after a verified run.
+    const trust = store.trustedClone();
+    if (trust) store.setTrustedClone({ ...trust, refs: { ...trust.refs, [`refs/heads/${branch}`]: mergeCommit } });
+    transaction(this.deps.db, () => {
+      mustHold(store.consumeGate(nonce, { kind: 'retry', base: true, oldBase, newBase, mergeCommit }), `RETRY ${RETRY_BASE_WORD}`);
+      // A Gate 2 still open was for the old HEAD: a new one follows the review and the acceptance test.
+      const merge = store.openGateForTicket(ticket.id, 'merge');
+      if (merge) store.consumeGate(merge.nonce, { kind: 'superseded' });
+      mustHold(store.unblock(ticket.id), `RETRY ${RETRY_BASE_WORD}`);
+      mustHold(store.updateBaseCommit(ticket.id, newBase), `RETRY ${RETRY_BASE_WORD}`);
+      // A fresh budget, as a RETRY of a limit block gives.
+      store.resetReviewRounds(ticket.id);
+      store.resetFixCycles(ticket.id);
+      const w = store.get(ticket.id)!.work;
+      store.saveWork(ticket.id, {
+        ...w,
+        // Records of the old HEAD: never reused for the merged one.
+        review: undefined,
+        smoke: undefined,
+        fixFrom: undefined,
+        fixedHead: undefined,
+        fixSource: undefined,
+        ownerChange: undefined,
+        smokeFixCycle: undefined,
+        removedUntracked: undefined,
+        // Back to work: completed again at the next merge, with a new Finish Date (as after CHANGES).
+        completedAt: undefined,
+        finishDateWritten: undefined,
+        blockedStepBeforeBaseUpdate: undefined,
+        ...([...blockSteps(ticket)].some((s) => RESYNC_STEPS.has(s)) ? { resync: true } : {}),
+      });
+      store.setState(ticket.id, 'REVIEWING');
+      this.enqueuePhase(ticket.id, 'review');
+    });
+    logger.info('base.updated', { ticketId: ticket.id, branch, oldBase, newBase, mergeCommit, mergeMs, state: 'REVIEWING', blockedStep: ticket.failedStep });
+  }
+
+  /**
+   * A blocked ticket blocked again by its own `RETRY base` (a conflict, or a
+   * check that needs the owner): the reply's gate is consumed and a new block
+   * gate opens with the new step and reason. The state it was blocked in and
+   * the event a plain RETRY replays stay as they were.
+   */
+  private async reblock(ticket: TicketRow, nonce: string, step: string, reason: string, maxChars?: number): Promise<void> {
+    const { store, logger } = this.deps;
+    const why = excerpt(reason, maxChars);
+    const next = this.nonce();
+    transaction(this.deps.db, () => {
+      mustHold(store.consumeGate(nonce, { kind: 'retry', base: true, blocked: step }), `RETRY ${RETRY_BASE_WORD}`);
+      mustHold(store.reblock(ticket.id, step), `RETRY ${RETRY_BASE_WORD}`);
+      // The first step stays known: a later plain RETRY still applies its side effects (budget resets, re-sync).
+      const w = store.get(ticket.id)!.work;
+      if (!w.blockedStepBeforeBaseUpdate && ticket.failedStep) store.saveWork(ticket.id, { ...w, blockedStepBeforeBaseUpdate: ticket.failedStep });
+      store.openGate(ticket.id, 'block', next);
+    });
+    logger.error('ticket.blocked', { ticketId: ticket.id, step, reason: why });
+    this.blockReasons.set(next, { step, reason: why });
+    await this.sendBlockGate(store.get(ticket.id)!, next);
   }
 
   /**

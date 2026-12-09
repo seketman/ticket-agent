@@ -9,6 +9,15 @@ export const KEYWORDS: Record<string, Record<Keyword, string>> = {
   es: { approve: 'APROBAR', reject: 'RECHAZAR', retry: 'REINTENTAR', changes: 'CAMBIOS' },
 };
 
+/**
+ * The word after RETRY (or the owner language's retry keyword) that asks the
+ * orchestrator to merge the latest base branch into the ticket branch first:
+ * `RETRY base`, `REINTENTAR base`, alone on the rest of the first line. The
+ * same word in every language: it names the base branch, a git term.
+ */
+export const RETRY_BASE_WORD = 'base';
+const RETRY_BASE_REST = new RegExp(`^${RETRY_BASE_WORD}[.,;:!]*$`, 'i');
+
 /** Keywords accepted for an owner language: English plus that language's, when known. */
 export function keywordsFor(ownerLanguage: string | undefined): Array<Record<Keyword, string>> {
   const lang = (ownerLanguage ?? 'en').toLowerCase().split(/[-_]/)[0]!;
@@ -21,7 +30,7 @@ export type ParsedReply =
   | { kind: 'reject'; reason: string }
   | { kind: 'answers'; text: string }
   | { kind: 'changes'; text: string }
-  | { kind: 'retry' }
+  | { kind: 'retry'; base?: true }
   | { kind: 'invalid'; reason: string };
 
 /** Which replies each gate accepts. */
@@ -99,7 +108,8 @@ export function parseReply(uniqueBody: string, gate: Gate, keywords: Array<Recor
     case 'changes':
       return continuation ? { kind: 'changes', text: continuation } : { kind: 'invalid', reason: 'CHANGES needs a description' };
     case 'retry':
-      return { kind: 'retry' };
+      // RETRY base only when the rest of the first line is exactly the word (trailing punctuation allowed); any other text is a plain RETRY, as before.
+      return RETRY_BASE_REST.test(match.rest) ? { kind: 'retry', base: true } : { kind: 'retry' };
   }
 }
 

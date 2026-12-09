@@ -44,6 +44,23 @@ describe('parseReply (rule 6)', () => {
   });
 });
 
+describe('RETRY base', () => {
+  it('is RETRY with the base word, in English and in the owner language; plain RETRY and other words stay plain', () => {
+    expect(parseReply('RETRY base', 'block', en)).toEqual({ kind: 'retry', base: true });
+    expect(parseReply('retry: Base.\nthe fix landed on develop', 'block', en)).toEqual({ kind: 'retry', base: true });
+    expect(parseReply('REINTENTAR base', 'block', es)).toEqual({ kind: 'retry', base: true });
+    expect(parseReply('RETRY base', 'block', es)).toEqual({ kind: 'retry', base: true });
+    expect(parseReply('RETRY', 'block', es)).toEqual({ kind: 'retry' });
+    expect(parseReply('RETRY baseline is fine now', 'block', en)).toEqual({ kind: 'retry' });
+    expect(parseReply('RETRY please', 'block', en)).toEqual({ kind: 'retry' });
+    expect(parseReply('RETRY base please', 'block', en)).toEqual({ kind: 'retry' });
+    expect(parseReply('RETRY base, the fix landed', 'block', en)).toEqual({ kind: 'retry' });
+    expect(parseReply('RETRY BASE!', 'block', en)).toEqual({ kind: 'retry', base: true });
+    expect(parseReply('REINTENTAR base', 'block', en)).toMatchObject({ kind: 'invalid' });
+    expect(parseReply('RETRY base', 'merge', en)).toMatchObject({ kind: 'invalid' });
+  });
+});
+
 describe('validateReply (rules 1-5)', () => {
   const gate = { nonce: 'abc123', gateMessageId: '<gate@x>', conversationId: 'conv-1', consumedAt: null };
   const reply = (over: Partial<IncomingReply> = {}): IncomingReply => ({

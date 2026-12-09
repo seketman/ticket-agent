@@ -303,3 +303,63 @@ describe('ticket worktrees', () => {
     ]);
   });
 });
+
+describe('mergeBase (RETRY base)', () => {
+  const who = { name: 'Ticket Agent', email: 'owner@example.com' };
+  const upstreamDevelop = (s: Awaited<ReturnType<typeof setup>>, file: string, text: string) => {
+    git(s.upstream, 'checkout', '-q', 'develop');
+    commit(s.upstream, file, text);
+    git(s.upstream, 'checkout', '-q', 'main');
+    return s.clone.syncToBase();
+  };
+
+  it('merges with a merge commit whose first parent is the old HEAD; up to date the second time; hooks never run', async () => {
+    const s = await setup();
+    const dir = await s.wt.ensure('1', 'reqs/1_x', s.base);
+    commit(dir, 'feature.txt');
+    const old = git(dir, 'rev-parse', 'HEAD');
+    // A hook a model could have planted in the shared .git: it would fail the merge if it ran (safeGit turns hooks off).
+    mkdirSync(path.join(s.cloneDir, '.git', 'hooks'), { recursive: true });
+    for (const hook of ['pre-merge-commit', 'commit-msg', 'post-merge']) writeFileSync(path.join(s.cloneDir, '.git', 'hooks', hook), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const next = await upstreamDevelop(s, 'b.txt', 'upstream\n');
+    const res = await s.wt.mergeBase(dir, 'reqs/1_x', next, 'Merge upstream/develop', who);
+    expect(res).toMatchObject({ status: 'merged', previous: old });
+    const head = (res as { head: string }).head;
+    expect(git(dir, 'rev-list', '--parents', '-n', '1', head).split(' ').slice(1)).toEqual([old, next]);
+    expect(git(dir, 'log', '-1', '--format=%an <%ae> %s')).toBe('Ticket Agent <owner@example.com> Merge upstream/develop');
+    expect(await s.wt.mergeBase(dir, 'reqs/1_x', next, 'again', who)).toEqual({ status: 'up-to-date', head });
+  });
+
+  it('a conflict is aborted with its paths, leaving HEAD and the worktree as they were; uncommitted changes refuse the merge', async () => {
+    const s = await setup();
+    const dir = await s.wt.ensure('2', 'reqs/2_x', s.base);
+    commit(dir, 'feature.txt', 'mine\n');
+    const old = git(dir, 'rev-parse', 'HEAD');
+    const next = await upstreamDevelop(s, 'feature.txt', 'theirs\n');
+    expect(await s.wt.mergeBase(dir, 'reqs/2_x', next, 'm', who)).toEqual({ status: 'conflict', paths: ['feature.txt'] });
+    expect(git(dir, 'rev-parse', 'HEAD')).toBe(old);
+    expect(git(dir, 'status', '--porcelain')).toBe('');
+    expect(() => git(dir, 'rev-parse', '-q', '--verify', 'MERGE_HEAD')).toThrow();
+    // A merge left half-done (an attempt killed mid-merge) is aborted first, then the merge runs again.
+    expect(() => git(dir, 'merge', '-q', '--no-ff', next)).toThrow();
+    expect(git(dir, 'rev-parse', '-q', '--verify', 'MERGE_HEAD')).toBe(next);
+    expect(await s.wt.mergeBase(dir, 'reqs/2_x', next, 'm', who)).toEqual({ status: 'conflict', paths: ['feature.txt'] });
+    expect(s.logger.lines.map((l) => l.event)).toContain('base.merge-aborted-leftover');
+    expect(git(dir, 'status', '--porcelain')).toBe('');
+    writeFileSync(path.join(dir, 'a.txt'), 'edited\n');
+    expect(await s.wt.mergeBase(dir, 'reqs/2_x', next, 'm', who)).toEqual({ status: 'dirty', files: ['a.txt'] });
+    expect(git(dir, 'rev-parse', 'HEAD')).toBe(old);
+  });
+
+  it('any other refusal (an untracked file the merge would overwrite) is returned as failed with the error, HEAD unchanged', async () => {
+    const s = await setup();
+    const dir = await s.wt.ensure('3', 'reqs/3_x', s.base);
+    commit(dir, 'feature.txt');
+    const old = git(dir, 'rev-parse', 'HEAD');
+    const next = await upstreamDevelop(s, 'generated.txt', 'theirs\n');
+    writeFileSync(path.join(dir, 'generated.txt'), 'local\n');
+    const res = await s.wt.mergeBase(dir, 'reqs/3_x', next, 'm', who);
+    expect(res).toMatchObject({ status: 'failed', error: expect.stringContaining('generated.txt') });
+    expect(git(dir, 'rev-parse', 'HEAD')).toBe(old);
+  });
+});

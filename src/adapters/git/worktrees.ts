@@ -53,6 +53,15 @@ export interface VerifyResult {
   current: WorkSnapshot;
 }
 
+/** What `mergeBase` did: merged (a new merge commit), nothing to merge, a conflict (aborted), refused (uncommitted changes), or failed otherwise (aborted). */
+export type BaseMergeResult =
+  | { status: 'merged'; head: string; previous: string }
+  | { status: 'up-to-date'; head: string }
+  | { status: 'conflict'; paths: string[] }
+  | { status: 'dirty'; files: string[] }
+  /** Any other refusal (untracked files in the way, a lock, a path too long): aborted, HEAD unchanged; a retry would fail the same way. */
+  | { status: 'failed'; error: string };
+
 export interface WorktreeOptions {
   /** The agent's own clone (`workspace/<owner-hash>/clone`). */
   cloneDir: string;
@@ -73,6 +82,8 @@ export const MAX_DIFF_CHARS = 60_000;
 
 const GIT_TIMEOUT_MS = 2 * MINUTE_MS;
 const WORKTREE_ADD_TIMEOUT_MS = 10 * MINUTE_MS;
+/** `RETRY base`'s merge: a large base update checks out many files. */
+const MERGE_TIMEOUT_MS = 10 * MINUTE_MS;
 
 /**
  * One git worktree per ticket, made from the agent's own clone (never the
@@ -197,16 +208,18 @@ export class TicketWorktrees {
     return (await this.git(['-C', dir, 'rev-parse', 'HEAD'])).stdout.trim();
   }
 
-  /** Commits on the branch since `baseCommit`, newest first, as "<sha> <subject>". */
+  /** Commits on the branch since `baseCommit` (merge commits left out), newest first, as "<sha> <subject>". */
   async log(dir: string, baseCommit: string, max = 50): Promise<string[]> {
-    const out = await this.git(['-C', dir, 'log', '--no-decorate', '--format=%h %s', `-${max}`, `${baseCommit}..HEAD`]);
+    // --no-merges: a `RETRY base` merge commit is the orchestrator's, not the ticket's work (PR text, Gate 2, prompts).
+    const out = await this.git(['-C', dir, 'log', '--no-decorate', '--no-merges', '--format=%h %s', `-${max}`, `${baseCommit}..HEAD`]);
     return out.stdout.split(/\r?\n/).filter(Boolean);
   }
 
-  /** M4: the branch's commits since `baseCommit`, oldest first, with subject and body (the squash commit's body). */
+  /** M4: the branch's commits since `baseCommit` (merge commits left out), oldest first, with subject and body (the squash commit's body). */
   async messages(dir: string, baseCommit: string, max = 200): Promise<Array<{ subject: string; body: string }>> {
     // Record and field separators: a subject or body cannot hold them.
-    const out = await this.git(['-C', dir, 'log', '--no-decorate', '--reverse', '--format=%x1e%s%x1f%b', `-${max}`, `${baseCommit}..HEAD`]);
+    // --no-merges: a `RETRY base` merge commit stays out of the PR body and the squash body.
+    const out = await this.git(['-C', dir, 'log', '--no-decorate', '--no-merges', '--reverse', '--format=%x1e%s%x1f%b', `-${max}`, `${baseCommit}..HEAD`]);
     return out.stdout
       .split('\x1e')
       .filter((r) => r.trim())
@@ -347,6 +360,70 @@ export class TicketWorktrees {
     return { head, isolation, work, current };
   }
 
+  /**
+   * `RETRY base`: merges `base` (a commit of the synced base branch) into the
+   * ticket branch checked out in `dir`, as the orchestrator, never a model:
+   * `git merge --no-ff --no-edit` with hooks and fsmonitor off (`safeGit`),
+   * no signing prompt, and `committer` as author and committer. Never a rebase
+   * or a reset: the old HEAD stays the merge commit's first parent, so a push
+   * of the result fast-forwards whatever was pushed before. A merge state left
+   * by an earlier attempt (killed mid-merge) is aborted first. A conflict, or
+   * any other failure, is aborted (`git merge --abort`), leaving the branch
+   * and the worktree as they were: conflicts return their paths, other
+   * refusals the error, and a timeout or kill throws after the abort.
+   * Uncommitted changes to tracked files refuse the merge before it starts.
+   */
+  async mergeBase(dir: string, branch: string, base: string, message: string, committer: { name: string; email: string }): Promise<BaseMergeResult> {
+    const ref = await this.probe(['-C', dir, 'symbolic-ref', '-q', 'HEAD']);
+    if (ref.code !== 0 || ref.stdout.trim() !== `refs/heads/${branch}`) {
+      throw new Error(`the worktree ${dir} is not on the ticket branch ${branch} (${ref.code === 0 ? ref.stdout.trim() : 'detached'})`);
+    }
+    if (await this.inMerge(dir)) {
+      await this.git(['-C', dir, 'merge', '--abort']);
+      this.logger.warn('base.merge-aborted-leftover', { dir });
+    }
+    // Not trimmed before splitting: each porcelain line starts with its two status columns (" M file").
+    const dirty = (await this.git(['-C', dir, 'status', '--porcelain', '--untracked-files=no'])).stdout.split(/\r?\n/).filter((l) => l.trim());
+    if (dirty.length) return { status: 'dirty', files: dirty.map((l) => l.slice(3)) };
+    const before = await this.head(dir);
+    const identity = ['-c', `user.name=${committer.name}`, '-c', `user.email=${committer.email}`];
+    let res: ProcessResult;
+    try {
+      res = await this.probe(['-C', dir, ...identity, 'merge', '--no-ff', '--no-edit', '--no-verify', '--no-gpg-sign', '-m', message, base], MERGE_TIMEOUT_MS);
+    } catch (err) {
+      // Timed out or killed: never leave the worktree mid-merge (best effort; the next attempt aborts a leftover too).
+      await this.abortMerge(dir);
+      throw err;
+    }
+    if (res.code === 0) {
+      const head = await this.head(dir);
+      return head === before ? { status: 'up-to-date', head } : { status: 'merged', head, previous: before };
+    }
+    const unmerged = (await this.git(['-C', dir, 'diff', '--name-only', '-z', '--diff-filter=U'])).stdout.split('\0').filter(Boolean);
+    if (await this.inMerge(dir)) await this.git(['-C', dir, 'merge', '--abort']);
+    const after = await this.head(dir);
+    if (after !== before) throw new Error(`the merge of ${base.slice(0, 12)} failed and HEAD moved from ${before.slice(0, 12)} to ${after.slice(0, 12)}`);
+    if (unmerged.length) return { status: 'conflict', paths: unmerged };
+    return { status: 'failed', error: `git merge failed (exit ${res.code}): ${excerpt(res.stderr || res.stdout)}` };
+  }
+
+  /** True while the worktree has a merge in progress (MERGE_HEAD). */
+  private async inMerge(dir: string): Promise<boolean> {
+    return (await this.probe(['-C', dir, 'rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code === 0;
+  }
+
+  /** Aborts a merge in progress, if any; a failure is logged, never thrown (the caller is already failing). */
+  private async abortMerge(dir: string): Promise<void> {
+    try {
+      if (await this.inMerge(dir)) {
+        await this.git(['-C', dir, 'merge', '--abort']);
+        this.logger.warn('base.merge-aborted', { dir });
+      }
+    } catch (err) {
+      this.logger.warn('base.merge-abort-failed', { dir, error: excerpt(err instanceof Error ? err.message : String(err)) });
+    }
+  }
+
   /** True when `dir` is a worktree of the agent's clone with HEAD on `branch`. */
   private async isTicketWorktree(dir: string, branch: string): Promise<boolean> {
     const top = await this.probe(['-C', dir, 'rev-parse', '--show-toplevel', '--git-common-dir']);
@@ -359,8 +436,8 @@ export class TicketWorktrees {
     return ref.code === 0 && ref.stdout.trim() === `refs/heads/${branch}`;
   }
 
-  private async probe(args: string[]): Promise<ProcessResult> {
-    const res = await this.run('git', [...this.safe, ...args], { timeoutMs: GIT_TIMEOUT_MS });
+  private async probe(args: string[], timeoutMs = GIT_TIMEOUT_MS): Promise<ProcessResult> {
+    const res = await this.run('git', [...this.safe, ...args], { timeoutMs });
     if (res.timedOut || res.aborted) throw new Error(`git ${gitStep(args)} ${res.aborted ? 'was aborted' : 'timed out'}.`);
     return res;
   }

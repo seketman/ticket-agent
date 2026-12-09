@@ -100,6 +100,12 @@ export interface WorkState {
   resync?: boolean;
   /** Untracked files (not ignored) the last implement or fix run left, removed before the tests and the review. */
   removedUntracked?: string[];
+  /**
+   * v0.14: the step a ticket was blocked at before its `RETRY base` blocked it again (a conflict, an
+   * isolation difference): a later plain RETRY still applies that step's side effects (budget resets,
+   * re-sync). Kept from the first re-block; cleared when the ticket is unblocked.
+   */
+  blockedStepBeforeBaseUpdate?: string;
   /** Set when the ticket's branch no longer exists in the clone (re-created): RETRY starts the implementation again. */
   branchLost?: boolean;
   /** M3: the latest smoke verdict (passed or failed) with the HEAD it tested. Reused when HEAD has not moved. */
@@ -353,6 +359,30 @@ export class TicketStore {
       .run(branch, baseCommit, this.now().toISOString(), id);
     const row = this.get(id);
     return { branch: row?.branch ?? branch, baseCommit: row?.baseCommit ?? baseCommit };
+  }
+
+  /**
+   * `RETRY base`: the ticket branch now contains a newer base commit (merged
+   * in by the orchestrator); later phases diff against it. Returns false when
+   * the ticket has no branch.
+   */
+  updateBaseCommit(id: string, baseCommit: string): boolean {
+    const result = this.db
+      .prepare('UPDATE tickets SET base_commit = ?, updated_at = ? WHERE id = ? AND branch IS NOT NULL')
+      .run(baseCommit, this.now().toISOString(), id);
+    return Number(result.changes) === 1;
+  }
+
+  /**
+   * A blocked ticket blocked again for another reason (a `RETRY base` whose
+   * merge conflicts): only the failed step changes; the state it was blocked
+   * in and the event a plain RETRY re-enqueues stay. False when not blocked.
+   */
+  reblock(id: string, failedStep: string): boolean {
+    const result = this.db
+      .prepare("UPDATE tickets SET failed_step = ?, updated_at = ? WHERE id = ? AND state = 'BLOCKED'")
+      .run(failedStep, this.now().toISOString(), id);
+    return Number(result.changes) === 1;
   }
 
   /** Replaces the ticket's work state; a `liveWrites` marker already stored is kept whatever `work` says. */
