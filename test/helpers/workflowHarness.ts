@@ -118,6 +118,8 @@ export interface Options {
   failFinishDate?: number;
   /** A moving clock: each reading advances it by this many ms (default: fixed at MONDAY_10). */
   clockStepMs?: number;
+  /** A clock the test drives (takes precedence over `clockStepMs`). */
+  now?: () => Date;
   /** M4: wire the code host (a scripted sandbox one) so tickets go on to the PR, Gate 2 and the merge. */
   codeHost?: boolean;
   /** M4: the deployment note the implement (and owner-change) runs report (null: they report none); read at each run. */
@@ -245,7 +247,7 @@ export async function harness(opts: Options = {}) {
   const config = parseConfig(raw);
   const db = openDatabase(':memory:');
   let tick = 0;
-  const clock = () => (opts.clockStepMs ? new Date(MONDAY_10.getTime() + opts.clockStepMs * tick++) : MONDAY_10);
+  const clock = opts.now ?? (() => (opts.clockStepMs ? new Date(MONDAY_10.getTime() + opts.clockStepMs * tick++) : MONDAY_10));
   const inbox = new Inbox(db, clock, 3);
   const faults = { crashOn: {} as Record<string, number[]> };
   const enqueued: Record<string, number> = {};

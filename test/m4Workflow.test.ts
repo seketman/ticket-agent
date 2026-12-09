@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { measuredHours, trackingMarker } from '../src/core/codeHostText.js';
 import { MetricsStore } from '../src/storage/metricsStore.js';
 import { cleanupDirs, failed, harness, MONDAY_10, passed } from './helpers/workflowHarness.js';
+import { workItem } from './helpers/fixtures.js';
 
 afterEach(cleanupDirs);
 
@@ -77,7 +78,8 @@ describe('M4 workflow: PR, Gate 2 and merge (sandbox code host, real git)', () =
     const h = await atGate2(61, { clockStepMs: 60_000 });
     const gate = h.store.openGateForTicket('61', 'merge')!;
     const start = h.store.approvalStart('61')!;
-    const measured = measuredHours(start, gate.sentAt);
+    // The harness clock starts Monday 10:00 UTC and moves a minute per reading: all inside the weekday window.
+    const measured = measuredHours(start, gate.sentAt, { window: { ...h.config.schedule.runWindow, holidays: h.config.schedule.holidays }, timeZone: h.config.timezone });
     expect(measured.hours).toBeGreaterThan(0.25);
     expect(gate2(h)[0]!.body).toContain(String(measured.hours));
     h.reply(61, 'APPROVE hours=3.5', 'merge');
@@ -85,6 +87,82 @@ describe('M4 workflow: PR, Gate 2 and merge (sandbox code host, real git)', () =
     expect(h.store.get('61')!.state).toBe('RESOLVED');
     expect(h.writer.list('61').find((w) => w.operation === 'logCompletedWork')!.payload).toEqual({ hours: 3.5, remainingWork: 0 });
     expect(h.store.get('61')!.work.merge).toMatchObject({ hours: 3.5, hoursOverridden: true });
+  });
+
+  /**
+   * Ticket `id` taken to Gate 2 across a night, with a runner-like window: weekdays 08:00-19:00 in Buenos Aires
+   * (UTC-3, no DST), no holidays. Gate 1 APPROVE (the Start Date) at Tue 2026-12-08 13:32:25 local; the
+   * orchestrator is off overnight, so once the approval is recorded the clock reads Wed 08:37:44 local, when the
+   * work goes on and Gate 2 opens. In the window: Tue 13:32:25-19:00:00 (5 h 27 min 35 s = 19 655 s) + Wed
+   * 08:00:00-08:37:44 (37 min 44 s = 2 264 s) = 21 919 s = 6.09 h -> 6 h at the nearest quarter (wall clock:
+   * 19 h 05 min -> 19 h).
+   */
+  async function overnightAtGate2(id: number): Promise<H> {
+    const approvedAt = new Date('2026-12-08T16:32:25Z');
+    const gate2At = new Date('2026-12-09T11:37:44Z');
+    let approved = (): boolean => false;
+    const h = await harness({
+      codeHost: true,
+      now: () => (approved() ? gate2At : approvedAt),
+      raw: (raw) => {
+        raw.timezone = 'America/Argentina/Buenos_Aires';
+        raw.schedule.runWindow = { days: ['mon', 'tue', 'wed', 'thu', 'fri'], start: '08:00', end: '19:00' };
+        raw.schedule.holidays = [];
+      },
+    });
+    approved = () => h.store.approvalStart(String(id)) !== null;
+    h.inbox.recordNewAssignment(workItem(id));
+    await h.worker.tick();
+    h.reply(id, 'APPROVE', 'estimate');
+    await h.drain();
+    expect(h.store.approvalStart(String(id))).toBe(approvedAt.toISOString());
+    expect(h.store.get(String(id))!.state).toBe('AWAITING_MERGE');
+    expect(h.store.openGateForTicket(String(id), 'merge')!.sentAt).toBe(gate2At.toISOString());
+    return h;
+  }
+
+  const loggedHours = (h: H, id: number) => h.writer.list(String(id)).find((w) => w.operation === 'logCompletedWork')!.payload;
+
+  it('the measured hours count only run-window time: a night between Gate 1 and Gate 2 is left out', async () => {
+    const h = await overnightAtGate2(63);
+    const mail = gate2(h)[0]!;
+    expect(mail.body).toContain('<strong>6 h</strong>');
+    expect(mail.body).toContain('measured: 6.09 h of run-window time');
+    const gate = h.store.openGateForTicket('63', 'merge')!;
+    expect(h.store.get('63')!.work.gate2Hours).toEqual({ nonce: gate.nonce, hours: 6, ms: 21_919_000, start: '2026-12-08T16:32:25.000Z', end: gate.sentAt });
+    h.reply(63, 'APPROVE', 'merge');
+    await h.drain();
+    expect(h.store.get('63')!.state).toBe('RESOLVED');
+    expect(loggedHours(h, 63)).toEqual({ hours: 6, remainingWork: 0 });
+    expect(h.store.get('63')!.work.merge).toMatchObject({ hours: 6, hoursOverridden: false });
+  });
+
+  it('APPROVE logs the hours frozen at Gate 2 even when the run window or holidays change in between', async () => {
+    const h = await overnightAtGate2(64);
+    expect(gate2(h)[0]!.body).toContain('<strong>6 h</strong>');
+    // After the email: Tue 2026-12-08 becomes a holiday and the window shrinks. Recomputing would now give
+    // Wed 08:00-08:30 only (0.5 h); the emailed 6 h must still be what is logged.
+    h.config.schedule.holidays.push('2026-12-08');
+    h.config.schedule.runWindow.end = '08:30';
+    h.reply(64, 'APPROVE', 'merge');
+    await h.drain();
+    expect(h.store.get('64')!.state).toBe('RESOLVED');
+    expect(loggedHours(h, 64)).toEqual({ hours: 6, remainingWork: 0 });
+    expect(h.events()).not.toContain('gate.hours-recomputed');
+  });
+
+  it('a Gate 2 opened before the hours were stored (no frozen value): APPROVE measures with the current window', async () => {
+    const h = await overnightAtGate2(65);
+    // As left by a version that did not store the measurement.
+    const { gate2Hours: _dropped, ...legacy } = h.store.get('65')!.work;
+    h.store.saveWork('65', legacy);
+    // With Tue 2026-12-08 a holiday by now, only Wed 08:00:00-08:37:44 counts: 2 264 s = 0.63 h -> 0.75 h.
+    h.config.schedule.holidays.push('2026-12-08');
+    h.reply(65, 'APPROVE', 'merge');
+    await h.drain();
+    expect(h.store.get('65')!.state).toBe('RESOLVED');
+    expect(loggedHours(h, 65)).toEqual({ hours: 0.75, remainingWork: 0 });
+    expect(h.events()).toContain('gate.hours-recomputed');
   });
 
   it('APPROVE slot= and hours= above the limit are refused; the gate stays open', async () => {

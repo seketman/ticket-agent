@@ -134,7 +134,7 @@ export interface Gate2Input extends WorkSummaryInput {
   subjectPrefix: string;
   ticket: { id: string; title: string; url: string };
   pr: { number: number; url: string; title: string };
-  /** The measured hours to log and how they were computed. */
+  /** The measured hours to log and how they were computed (`ms`: the run-window time counted, before rounding). */
   hours: { hours: number; start: string; end: string; ms: number };
   /** The CHANGES replies so far, and the limit. */
   ownerChanges: { used: number; max: number };
@@ -170,10 +170,10 @@ export function gate2Email(input: Gate2Input): OutgoingMail {
     `<p><a href="${e(input.ticket.url)}">#${e(input.ticket.id)} ${e(input.ticket.title)}</a> is ready to merge.</p>`,
     `<h4>Pull request</h4><p><a href="${e(input.pr.url)}">#${input.pr.number} ${e(input.pr.title)}</a></p>`,
     input.sandboxCarryover
-      ? '<p><strong>Note:</strong> this ticket was worked in sandbox mode and its pull request was redone live, so the measured hours include the time it waited in sandbox mode. Reply «APPROVE hours=&lt;n&gt;» to log the hours the work really took.</p>'
+      ? '<p><strong>Note:</strong> this ticket was worked in sandbox mode and its pull request was redone live, so the measured hours include the time it waited in sandbox mode inside the run window. Reply «APPROVE hours=&lt;n&gt;» to log the hours the work really took.</p>'
       : '',
     input.textUnsettled ? '<p><strong>Note:</strong> a repository workflow kept rewriting the pull request title or body; the agent sets them again right before the merge.</p>' : '',
-    `<h4>Hours to log</h4><p><strong>${input.hours.hours} h</strong> (measured: ${measured} h from the Start Date ${e(input.hours.start)} to this email ${e(input.hours.end)}, your waits at the gates included, rounded to the nearest quarter hour). Approving writes them as Completed Work, sets Remaining Work to 0, writes the Finish Date and sets the ticket Resolved.</p>`,
+    `<h4>Hours to log</h4><p><strong>${input.hours.hours} h</strong> (measured: ${measured} h of run-window time from the Start Date ${e(input.hours.start)} to this email ${e(input.hours.end)}; only time inside the run window counts, your waits at the gates inside it included, while nights, days outside the run window and holidays are left out; rounded to the nearest quarter hour). Approving writes them as Completed Work, sets Remaining Work to 0, writes the Finish Date and sets the ticket Resolved.</p>`,
     input.tracking
       ? `<h4>Tracking issue</h4><p>After the merge this block is appended to the end of ${e(input.tracking.issue)} (the merge commit fills in the sha):</p><pre>${e(input.tracking.preview)}</pre>`
       : '',

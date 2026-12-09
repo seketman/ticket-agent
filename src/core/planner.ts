@@ -1,8 +1,11 @@
 // Retired for this profile: not on the Gate 1 or APPROVE path; see docs/design.md#time-slot-planner.
 import type { Day } from '../config/schema.js';
 import type { TimeRange } from './ports.js';
-import { HOUR_MS, MINUTE_MS } from './time.js';
-import { localDayAndTime } from './runWindow.js';
+import { MINUTE_MS } from './time.js';
+import { addDays, localDayAndTime, localToUtc } from './runWindow.js';
+
+// They live in runWindow.ts (the Gate 2 hours need them too); re-exported for existing callers.
+export { addDays, localToUtc } from './runWindow.js';
 
 /** The `schedule` settings the planner reads. */
 export interface PlanningSchedule {
@@ -17,47 +20,6 @@ export interface PlanningSchedule {
 
 /** How far ahead allocation looks for free work time before giving up. */
 export const MAX_PLANNING_DAYS = 366;
-
-/** Offset of `timeZone` from UTC at `instant`, in ms (local wall clock minus UTC). */
-function tzOffsetMs(instant: number, timeZone: string): number {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(new Date(instant));
-  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value);
-  const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
-  return asUtc - Math.floor(instant / 1000) * 1000;
-}
-
-/**
- * The UTC instant of local wall-clock `time` on local `date` in `timeZone`.
- * In a DST gap (a wall time that does not exist) the result moves forward by
- * the gap: 02:30 on a spring-forward night becomes 03:30. In an overlap (a
- * wall time that happens twice) it is the first occurrence.
- */
-export function localToUtc(date: string, time: string, timeZone: string): Date {
-  const [y, mo, d] = date.split('-').map(Number) as [number, number, number];
-  const [h, mi] = time.split(':').map(Number) as [number, number];
-  const wall = Date.UTC(y, mo - 1, d, h, mi);
-  // The offsets in force half a day either side cover any single DST change near `wall`.
-  const before = tzOffsetMs(wall - 12 * HOUR_MS, timeZone);
-  const after = tzOffsetMs(wall + 12 * HOUR_MS, timeZone);
-  const valid = [...new Set([before, after])].map((o) => wall - o).filter((t) => wall - tzOffsetMs(t, timeZone) === t);
-  // Overlap: both are valid, take the earlier. Gap: neither is; the offset before the change moves it forward.
-  return new Date(valid.length ? Math.min(...valid) : wall - before);
-}
-
-/** `date` ("yyyy-MM-dd") plus `days` calendar days. */
-export function addDays(date: string, days: number): string {
-  const [y, m, d] = date.split('-').map(Number) as [number, number, number];
-  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
-}
 
 /** Minutes of work a range must cover: the raw hours rounded up to the slot grid. */
 export function workMinutes(hours: number, granularityMinutes: number): number {

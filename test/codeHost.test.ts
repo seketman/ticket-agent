@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { GhApiError, GhCodeHost, pushFailure } from '../src/adapters/github/codeHost.js';
 import { SandboxCodeHost } from '../src/adapters/sandbox/codeHost.js';
 import { parseConfig } from '../src/config/load.js';
+import type { Day } from '../src/config/schema.js';
 import {
   appendTrackingBlock,
   blockText,
@@ -170,11 +171,23 @@ describe('code-host text (templates)', () => {
   });
 
   it('measured hours: nearest quarter hour, at least a quarter', () => {
+    // Monday 10:00 UTC onwards, all inside a weekday 08:00-19:00 UTC window (the last span ends at 18:07), so the
+    // window clips nothing and these check the rounding alone.
+    const measuring = { window: { days: ['mon', 'tue', 'wed', 'thu', 'fri'] as Day[], start: '08:00', end: '19:00' }, timeZone: 'UTC' };
     const at = (min: number) => new Date(Date.UTC(2026, 0, 5, 10, min)).toISOString();
-    expect(measuredHours(at(0), at(0)).hours).toBe(0.25);
-    expect(measuredHours(at(0), at(52)).hours).toBe(0.75);
-    expect(measuredHours(at(0), at(53)).hours).toBe(1);
-    expect(measuredHours(at(0), at(8 * 60 + 7))).toEqual({ hours: 8, ms: (8 * 60 + 7) * 60_000 });
+    expect(measuredHours(at(0), at(0), measuring).hours).toBe(0.25);
+    expect(measuredHours(at(0), at(52), measuring).hours).toBe(0.75);
+    expect(measuredHours(at(0), at(53), measuring).hours).toBe(1);
+    expect(measuredHours(at(0), at(8 * 60 + 7), measuring)).toEqual({ hours: 8, ms: (8 * 60 + 7) * 60_000 });
+  });
+
+  it('measured hours with a run window: only in-window time counts, same rounding', () => {
+    const measuring = { window: { days: ['mon', 'tue', 'wed', 'thu', 'fri'] as Day[], start: '08:00', end: '19:00', holidays: [] }, timeZone: 'America/Argentina/Buenos_Aires' };
+    // Gate 1 approved Tue 13:32:25 local, Gate 2 Wed 08:37:44 local: 21 919 s in the window (6.09 h) -> 6 h, not the 19 h 05 min of wall clock.
+    expect(measuredHours('2026-12-08T16:32:25.000Z', '2026-12-09T11:37:44.000Z', measuring)).toEqual({ hours: 6, ms: 21_919_000 });
+    // Entirely outside the window (a night): the floor of a quarter hour.
+    expect(measuredHours('2026-12-08T23:00:00.000Z', '2026-12-09T10:00:00.000Z', measuring)).toEqual({ hours: 0.25, ms: 0 });
+    expect(() => measuredHours('not a date', '2026-12-09T10:00:00.000Z', measuring)).toThrow(/Cannot measure/);
   });
 
   it('push refusal: the base and protected branches, and a protected remote however its URL is written', () => {

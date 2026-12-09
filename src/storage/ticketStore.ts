@@ -130,8 +130,14 @@ export interface WorkState {
   hostMode?: 'sandbox' | 'live';
   /** M4: the mode the Gate 1 tracker writes were made in (absent: before M4, treated as sandbox when it matters). */
   trackerMode?: 'sandbox' | 'live';
-  /** M4: the ticket's progress came from sandbox mode and was redone live: Gate 2 says the measured hours include the sandbox time. */
+  /** M4: the ticket's progress came from sandbox mode and was redone live: Gate 2 says the measured hours include the in-window sandbox time. */
   sandboxCarryover?: boolean;
+  /**
+   * M4 (v0.9): the hours measured when the Gate 2 with this `nonce` was opened (Start Date `start` to the
+   * gate's open time `end`, run-window time `ms`, rounded `hours`). Frozen: a reused unsent gate shows the
+   * same value and APPROVE logs it, whatever the run window or holidays say by then.
+   */
+  gate2Hours?: { nonce: string; hours: number; ms: number; start: string; end: string };
   /**
    * M4 (open item 38): the branch pushed to on the code host when it is not the local branch: after the
    * history diverged from what was pushed (a re-created clone), the work goes to `<branch>-<n>`, never by

@@ -9,6 +9,7 @@
  * placeholder values (ticket and model text) are sanitized.
  */
 import { HOUR_MS } from './time.js';
+import { inWindowMs, type RunWindow } from './runWindow.js';
 
 /** Placeholders a pull request title or body template may use. */
 export const PR_PLACEHOLDERS = ['taskId', 'taskTitle', 'taskUrl', 'storyId', 'storyTitle', 'storyUrl', 'summary', 'branch', 'baseBranch', 'commits', 'criteria'] as const;
@@ -264,15 +265,27 @@ export function appendTrackingBlock(body: string, marker: string, block: string)
 /** Completed Work is rounded to this many hours (a quarter hour). */
 export const HOURS_STEP = 0.25;
 
+/** The run window a measurement counts, in its time zone (see `measuredHours`). */
+export interface MeasuringWindow {
+  window: RunWindow;
+  timeZone: string;
+}
+
 /**
- * The hours to log (owner decision, closes open item 7): the measured
- * elapsed time from `start` (the Start Date: the Gate 1 approval) to `end`
- * (when the Gate 2 email was sent), owner gate waits included, rounded to the
- * nearest quarter hour (half up), at least a quarter hour.
+ * The hours to log (owner decision, closes open item 7; refined in design
+ * v0.9): the time from `start` (the Start Date: the Gate 1 approval) to `end`
+ * (when the Gate 2 email was sent) that falls inside the run window
+ * (`schedule.runWindow` with `schedule.holidays`, in the config time zone),
+ * owner gate waits inside it included; nights, non-run days and holidays are
+ * left out. Rounded to the nearest quarter hour (half up), at least a quarter
+ * hour. `ms` is the counted time before rounding. The window is required:
+ * there is no wall-clock measurement.
  */
-export function measuredHours(start: string, end: string): { hours: number; ms: number } {
-  const ms = Math.max(0, Date.parse(end) - Date.parse(start));
-  if (!Number.isFinite(ms)) throw new Error(`Cannot measure hours between "${start}" and "${end}".`);
+export function measuredHours(start: string, end: string, measuring: MeasuringWindow): { hours: number; ms: number } {
+  const from = Date.parse(start);
+  const to = Date.parse(end);
+  if (!Number.isFinite(from) || !Number.isFinite(to)) throw new Error(`Cannot measure hours between "${start}" and "${end}".`);
+  const ms = inWindowMs(measuring.window, new Date(from), new Date(to), measuring.timeZone);
   const quarters = Math.round(ms / HOUR_MS / HOURS_STEP);
   return { hours: Math.max(HOURS_STEP, quarters * HOURS_STEP), ms };
 }

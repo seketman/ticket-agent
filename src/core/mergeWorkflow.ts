@@ -20,6 +20,7 @@ import {
   formatCommits,
   formatCriteria,
   measuredHours,
+  type MeasuringWindow,
   PREVIEW_SHA,
   type PullRequestText,
   pullRequestText,
@@ -365,11 +366,17 @@ export class MergeWorkflow {
     const nonce = pending && !pending.gateMessageId ? pending.nonce : this.nonce();
     if (nonce !== pending?.nonce) transaction(this.deps.db, () => store.openGate(ticket.id, 'merge', nonce));
     const gate = store.gateByNonce(nonce)!;
+    // Hours to log: Start Date → this gate (opened just before its email), run-window time only, owner waits inside
+    // it included. Measured once per gate and stored with its nonce: a reused unsent gate and APPROVE use that value.
+    let hours = store.get(ticket.id)!.work.gate2Hours;
+    if (hours?.nonce !== nonce) {
+      const start = store.approvalStart(ticket.id);
+      if (!start) throw new PhaseError('No Start Date is recorded for this ticket (it was never approved at Gate 1).', 'gate-2', { blockNow: true });
+      const frozen = { nonce, ...measuredHours(start, gate.sentAt, this.measuringWindow()), start, end: gate.sentAt };
+      transaction(this.deps.db, () => store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, gate2Hours: frozen }));
+      hours = frozen;
+    }
     const fresh = store.get(ticket.id)!;
-    // Hours to log: Start Date → this gate (opened just before its email), owner waits included.
-    const start = store.approvalStart(ticket.id);
-    if (!start) throw new PhaseError('No Start Date is recorded for this ticket (it was never approved at Gate 1).', 'gate-2', { blockNow: true });
-    const hours = measuredHours(start, gate.sentAt);
     const state = fresh.work;
     const commits = await this.host.gitStep(() => work.worktrees.log(at.dir, at.baseCommit), 'pr');
     const tracking = config.codeHost.trackingIssue
@@ -382,7 +389,7 @@ export class MergeWorkflow {
       subjectPrefix: config.mailbox.subjectPrefix,
       ticket: { id: ticket.id, title: detail.title, url: detail.url },
       pr,
-      hours: { hours: hours.hours, ms: hours.ms, start, end: gate.sentAt },
+      hours: { hours: hours.hours, ms: hours.ms, start: hours.start, end: hours.end },
       ownerChanges: { used: fresh.ownerChanges, max: config.workflow.maxOwnerChanges },
       tracking,
       textUnsettled,
@@ -409,6 +416,27 @@ export class MergeWorkflow {
       if (fresh.work.sandboxCarryover) store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, sandboxCarryover: undefined });
     });
     logger.info('gate.sent', { ticketId: ticket.id, gate: 'merge', pr: pr.number, hours: hours.hours });
+  }
+
+  /**
+   * The measured hours of the Gate 2 with `nonce`: the value stored when it was opened (the one its email
+   * showed). A gate opened before v0.9 has none stored: computed now with the current run window and holidays
+   * (logged). Null without a Start Date.
+   */
+  private gate2Measured(ticket: TicketRow, nonce: string, sentAt: string): number | null {
+    const stored = this.deps.store.get(ticket.id)?.work.gate2Hours;
+    if (stored?.nonce === nonce) return stored.hours;
+    const start = this.deps.store.approvalStart(ticket.id);
+    if (!start) return null;
+    const hours = measuredHours(start, sentAt, this.measuringWindow()).hours;
+    this.deps.logger.warn('gate.hours-recomputed', { ticketId: ticket.id, hours });
+    return hours;
+  }
+
+  /** The run window Gate 2 hours count: `schedule.runWindow` with the holidays, in the config time zone. */
+  private measuringWindow(): MeasuringWindow {
+    const { config } = this.deps;
+    return { window: { ...config.schedule.runWindow, holidays: config.schedule.holidays }, timeZone: config.timezone };
   }
 
   /** The tracking-issue block for this ticket (the preview at Gate 2 has no merge sha yet). */
@@ -461,8 +489,8 @@ export class MergeWorkflow {
   /**
    * APPROVE at Gate 2: the owner check first (a reassigned ticket goes to
    * REASSIGNED: nothing was merged); then the hours to log (the owner's
-   * `hours=`, else the measured hours the email showed, recomputed from the
-   * same two times) and the HEAD to merge are recorded, and AWAITING_MERGE →
+   * `hours=`, else the measured hours the email showed, as stored when the
+   * gate was opened) and the HEAD to merge are recorded, and AWAITING_MERGE →
    * MERGING with the merge phase enqueued, in one transaction.
    */
   private async approveMerge(ticket: TicketRow, nonce: string, override: number | undefined): Promise<void> {
@@ -472,8 +500,7 @@ export class MergeWorkflow {
     const gate = store.gateByNonce(nonce)!;
     const head = ticket.work.smoke?.head;
     if (!ticket.work.pr || !head || !this.testedHead(ticket.work, head)) throw new PhaseError('No pull request or tested HEAD is recorded for this ticket.', 'gate-2', { blockNow: true });
-    const start = store.approvalStart(ticket.id);
-    const measured = start ? measuredHours(start, gate.sentAt).hours : null;
+    const measured = this.gate2Measured(ticket, nonce, gate.sentAt);
     const hours = override ?? measured;
     if (hours === null) throw new PhaseError('No Start Date is recorded for this ticket, so the hours cannot be measured; reply APPROVE hours=<n>.', 'gate-2');
     transaction(this.deps.db, () => {
