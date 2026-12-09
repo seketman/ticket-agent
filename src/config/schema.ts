@@ -173,6 +173,20 @@ const agent = z
     model: z.string().min(1).optional(),
     /** Warn (log, notice, heartbeat) this many days before the Claude login expires. */
     loginWarnDays: z.number().int().min(0).max(60).default(3),
+    /**
+     * The owner's time-boxed exception to design open item 28: with `"sandbox": false`,
+     * implement and fix runs (and the smoke app) run as the owner's own OS user until the
+     * end of `until` (local day in `timezone`). `acceptedRisk` must be literally true; `until`
+     * at most 14 days after the day the config is loaded (checked in parseConfig). Absent:
+     * live mode refuses those runs. Item 28 stays required; see core/unisolatedShell.ts.
+     */
+    unisolatedShell: z
+      .object({
+        acceptedRisk: z.literal(true, { error: 'must be literally true: the owner accepts the risk of open item 28 for this window' }),
+        until: isoDate,
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 

@@ -9,6 +9,7 @@ import { createJsonlLogger } from './logging/logger.js';
 import { printable, redactText } from './logging/redact.js';
 import type { Config } from './config/schema.js';
 import { heartbeatTarget } from './core/heartbeat.js';
+import { unisolatedShellModeLine } from './core/unisolatedShell.js';
 import { patExpiryStatus } from './core/patExpiry.js';
 import { assertNoApiKey, describeClaudeAuth, readClaudeAuth } from './core/claudeAuth.js';
 import { runProcess } from './core/process.js';
@@ -149,8 +150,13 @@ async function reset(configPath: string, args: string[], apply: boolean): Promis
   });
 }
 
-const describeMode = (config: Config) =>
-  `Mode: ${config.sandbox ? 'sandbox (tracker and code-host writes recorded locally, never sent)' : 'live (tracker and code-host writes are sent)'}; mailbox: ${config.mailbox.adapter}\n`;
+const describeMode = (config: Config, now = new Date()) => {
+  const security = unisolatedShellModeLine(config, now);
+  return (
+    `Mode: ${config.sandbox ? 'sandbox (tracker and code-host writes recorded locally, never sent)' : 'live (tracker and code-host writes are sent)'}; mailbox: ${config.mailbox.adapter}\n` +
+    (security ? `${security}\n` : '')
+  );
+};
 
 /** Read-only view of the state database: opened read-only, never migrated. */
 async function status(configPath: string): Promise<number> {

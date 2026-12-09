@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { platform, tmpdir } from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -243,6 +243,74 @@ describe('startOrchestrator', () => {
     try {
       expect(deps.logger.lines.find((l) => l.event === 'workflow.smoke-resumed')).toMatchObject({ data: { count: 1 } });
       expect(new Inbox(track(openDatabase(paths.stateDb))).hasPendingPhase('5')).toBe(true);
+    } finally {
+      await orchestrator.stop();
+    }
+  });
+
+  it("live mode with the owner's active exception (agent.unisolatedShell): logged at startup, in orchestrator.mode and in the startup notice", async () => {
+    const { config, baseDir, deps, paths } = setup((raw) => {
+      raw.sandbox = false;
+      raw.mailbox = { adapter: 'local', subjectPrefix: '[TA]' };
+      raw.codeHost.clone = { url: 'https://host.example/r.git' };
+      raw.agent.command = AGENT_COMMAND;
+      raw.schedule.startupEmail = true;
+    });
+    // Set after parsing: the window is checked against the load date, and this test pins its own clock.
+    config.agent.unisolatedShell = { acceptedRisk: true, until: '2026-12-16' };
+    const fields = Object.values(config.workItems.fields).map((referenceName) => ({ referenceName }));
+    deps.fetchFn = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('/_apis/connectionData')) return json({ authenticatedUser: { properties: { Account: { $value: config.owner.email } } } });
+      if (url.includes('/_apis/wit/fields')) return json({ value: fields });
+      return json({ workItems: [] });
+    }) as typeof fetch;
+    deps.run = (async (command: string) => {
+      if (command === config.agent.command) return { code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', loginExpiresAt: '2099-01-01T00:00:00Z' }), stderr: '' };
+      return { code: 0, stdout: config.owner.githubAccount, stderr: '' };
+    }) as typeof deps.run;
+    const orchestrator = await startOrchestrator(config, baseDir, { ...deps, now: () => new Date('2026-12-09T12:00:00Z') });
+    try {
+      expect(deps.logger.lines.find((l) => l.event === 'security.unisolated-shell')).toMatchObject({ level: 'warn', data: { until: '2026-12-16' } });
+      expect(deps.logger.lines.some((l) => l.event === 'workflow.shell-phases-disabled')).toBe(false);
+      expect(deps.logger.lines.find((l) => l.event === 'orchestrator.mode')?.data).toEqual({ mode: 'live', mailbox: 'local', workflow: 'enabled', unisolatedShellUntil: '2026-12-16' });
+      const outbox = path.join(paths.root, 'mailbox', 'outbox');
+      const notice = readdirSync(outbox).map((f) => readFileSync(path.join(outbox, f), 'utf8')).find((html) => html.includes('The agent started'));
+      expect(notice).toMatch(/execute as the owner's user until 2026-12-16 .*open item 28/);
+    } finally {
+      await orchestrator.stop();
+    }
+  });
+
+  it('live mode with an expired exception: shell phases disabled at startup, naming the end date; nothing in the notice', async () => {
+    const { config, baseDir, deps, paths } = setup((raw) => {
+      raw.sandbox = false;
+      raw.mailbox = { adapter: 'local', subjectPrefix: '[TA]' };
+      raw.codeHost.clone = { url: 'https://host.example/r.git' };
+      raw.agent.command = AGENT_COMMAND;
+      raw.schedule.startupEmail = true;
+    });
+    config.agent.unisolatedShell = { acceptedRisk: true, until: '2026-12-08' };
+    const fields = Object.values(config.workItems.fields).map((referenceName) => ({ referenceName }));
+    deps.fetchFn = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('/_apis/connectionData')) return json({ authenticatedUser: { properties: { Account: { $value: config.owner.email } } } });
+      if (url.includes('/_apis/wit/fields')) return json({ value: fields });
+      return json({ workItems: [] });
+    }) as typeof fetch;
+    deps.run = (async (command: string) => {
+      if (command === config.agent.command) return { code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', loginExpiresAt: '2099-01-01T00:00:00Z' }), stderr: '' };
+      return { code: 0, stdout: config.owner.githubAccount, stderr: '' };
+    }) as typeof deps.run;
+    const orchestrator = await startOrchestrator(config, baseDir, { ...deps, now: () => new Date('2026-12-09T12:00:00Z') });
+    try {
+      expect(deps.logger.lines.some((l) => l.event === 'security.unisolated-shell')).toBe(false);
+      expect(deps.logger.lines.find((l) => l.event === 'workflow.shell-phases-disabled')?.data).toMatchObject({ reason: expect.stringMatching(/open item 28.*ended on 2026-12-08/) });
+      expect(deps.logger.lines.find((l) => l.event === 'orchestrator.mode')?.data).toEqual({ mode: 'live', mailbox: 'local', workflow: 'enabled' });
+      const outbox = path.join(paths.root, 'mailbox', 'outbox');
+      const notice = readdirSync(outbox).map((f) => readFileSync(path.join(outbox, f), 'utf8')).find((html) => html.includes('The agent started'));
+      expect(notice).toBeDefined();
+      expect(notice).not.toMatch(/owner's user/);
     } finally {
       await orchestrator.stop();
     }

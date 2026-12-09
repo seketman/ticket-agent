@@ -14,6 +14,7 @@ import { type ReviewRecord, TERMINAL_STATES, type TestRun, type TicketRow, type 
 import { branchName, configKeysChanged } from '../adapters/git/worktrees.js';
 import type { VerifyResult, WorkSnapshot } from '../adapters/git/worktrees.js';
 import { MINUTE_MS } from './time.js';
+import { unisolatedShellState } from './unisolatedShell.js';
 import { type Analysis, type AnalyzeContext, analysisSchema, analyzePrompt, analyzeRequest, analyzeWithAnswersPrompt, reanalyzePrompt } from './analyze.js';
 import type { ClaudeRunRequest, ClaudeRunResult } from './claude.js';
 import { blockEmail, gate1Email } from './gateEmail.js';
@@ -167,6 +168,11 @@ export const BRANCH_LOST =
 /** Why a shell phase is refused outside sandbox mode. */
 export const SHELL_NEEDS_SANDBOX =
   'Implement and fix runs (Bash) are refused with "sandbox": false: their isolation stops accidental pushes, not a hostile model, until model runs execute as a separate OS user (design open item 28). Set "sandbox": true, then reply RETRY.';
+
+/** Added to SHELL_NEEDS_SANDBOX when the owner's time-boxed exception (agent.unisolatedShell) has ended. */
+export function unisolatedShellExpired(until: string): string {
+  return `The owner's time-boxed exception (agent.unisolatedShell) ended on ${until}.`;
+}
 
 /** The step of a block raised when reviews keep finding problems; RETRY gives the ticket a fresh budget of rounds. */
 export const REVIEW_LIMIT_STEP = 'review-limit';
@@ -757,12 +763,23 @@ export class TicketWorkflow {
    * Before any run of model-written code (a shell phase, or the smoke phase's
    * app): the shell's isolation stops accidents, not a hostile model (design:
    * Shell runs), so until model runs execute as a separate OS user (open item
-   * 28) these run only in sandbox mode; the guard hook must be working; and a
-   * RETRY of an isolation-type block re-syncs the clone first.
+   * 28) these run only in sandbox mode, or in live mode while the owner's
+   * time-boxed exception (`agent.unisolatedShell`) is active when the run
+   * starts (returned, for the run's log); the guard hook must be working; and
+   * a RETRY of an isolation-type block re-syncs the clone first.
    */
-  private async codeRunGate(ticket: TicketRow, work: WorkDeps, what: string): Promise<void> {
+  private async codeRunGate(ticket: TicketRow, work: WorkDeps, what: string): Promise<{ unisolatedShellUntil?: string }> {
     const { config, store, logger } = this.deps;
-    if (!config.sandbox) throw new PhaseError(SHELL_NEEDS_SANDBOX, 'shell-isolation', { blockNow: true });
+    let unisolatedShellUntil: string | undefined;
+    if (!config.sandbox) {
+      // The owner's time-boxed exception (agent.unisolatedShell), checked when the run starts.
+      const exception = unisolatedShellState(config, this.now());
+      if (exception.status === 'absent') throw new PhaseError(SHELL_NEEDS_SANDBOX, 'shell-isolation', { blockNow: true });
+      if (exception.status === 'expired') {
+        throw new PhaseError(`${SHELL_NEEDS_SANDBOX} ${unisolatedShellExpired(exception.until)}`, 'shell-isolation', { blockNow: true });
+      }
+      unisolatedShellUntil = exception.until;
+    }
     try {
       await work.checkGuard();
     } catch (err) {
@@ -773,6 +790,8 @@ export class TicketWorkflow {
       store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, resync: undefined });
       logger.info('clone.resynced-after-retry', { ticketId: ticket.id });
     }
+    if (unisolatedShellUntil) logger.warn('security.unisolated-shell-in-use', { ticketId: ticket.id, what, until: unisolatedShellUntil });
+    return unisolatedShellUntil ? { unisolatedShellUntil } : {};
   }
 
   private async shellRun(
@@ -784,7 +803,7 @@ export class TicketWorkflow {
     mustMoveFrom: string | null,
   ): Promise<{ head: string; removed: string[]; deployNote: string | undefined }> {
     const { config, store, logger } = this.deps;
-    await this.codeRunGate(ticket, work, 'shell run');
+    const exception = await this.codeRunGate(ticket, work, 'shell run');
     const trusted = await this.trustedState(ticket, work, at.branch, `before the ${phase} run`);
     const req = shellRequest(prompt, {
       cwd: at.dir,
@@ -793,7 +812,7 @@ export class TicketWorkflow {
       timeoutMs: config.agent.implementTimeoutMinutes * MINUTE_MS,
       model: config.agent.model,
     });
-    const run = await this.runRecorded(ticket.id, phase, req, workResultSchema, { branch: at.branch });
+    const run = await this.runRecorded(ticket.id, phase, req, workResultSchema, { branch: at.branch, ...exception });
     const aborted = run.result.aborted === true;
     if (run.result.killFailed) {
       throw await this.blockingError(
@@ -1770,7 +1789,7 @@ export class TicketWorkflow {
     const label = phase.charAt(0).toUpperCase() + phase.slice(1);
     const timeoutMinutes = Math.round(req.timeoutMs / MINUTE_MS);
     const runId = store.startRun(ticketId, phase);
-    logger.info('run.started', { ticketId, phase, resume });
+    logger.info('run.started', { ticketId, phase, resume, ...extra });
     let result: ClaudeRunResult | undefined;
     let parsed: ReturnType<typeof schema.safeParse> | undefined;
     try {

@@ -1,6 +1,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { configSchema, type Config } from './schema.js';
+import { unisolatedShellWindowProblem } from '../core/unisolatedShell.js';
 
 export class ConfigError extends Error {
   constructor(
@@ -94,8 +95,11 @@ export function findPlaceholders(raw: unknown): string[] {
   return problems;
 }
 
-/** Validates an already-parsed config object. Throws ConfigError listing every problem. */
-export function parseConfig(raw: unknown): Config {
+/**
+ * Validates an already-parsed config object. Throws ConfigError listing every problem.
+ * `now` dates the load: `agent.unisolatedShell.until` may lie at most 14 days after it.
+ */
+export function parseConfig(raw: unknown, now: Date = new Date()): Config {
   const placeholders = findPlaceholders(raw);
   const reported = new Set(placeholders.map((p) => p.slice(0, p.indexOf(':'))));
   const result = configSchema.safeParse(raw);
@@ -107,6 +111,11 @@ export function parseConfig(raw: unknown): Config {
         .filter((i) => !reported.has(i.path) && !(i.path.startsWith('forbiddenTerms') && reported.has('forbiddenTerms')))
         .map((i) => `${i.path}: ${i.message}`);
   const problems = [...placeholders, ...schemaProblems];
+  const exception = result.success ? result.data.agent.unisolatedShell : undefined;
+  if (result.success && exception) {
+    const window = unisolatedShellWindowProblem(exception.until, result.data.timezone, now);
+    if (window) problems.push(`agent.unisolatedShell.until: ${window}`);
+  }
   if (problems.length || !result.success) {
     throw new ConfigError('Invalid configuration:', problems);
   }
@@ -117,7 +126,7 @@ export function defaultConfigPath(cwd = process.cwd()): string {
   return path.resolve(process.env.TICKET_AGENT_CONFIG ?? path.join(cwd, 'config.local.json'));
 }
 
-export function loadConfig(configPath = defaultConfigPath()): LoadedConfig {
+export function loadConfig(configPath = defaultConfigPath(), now: Date = new Date()): LoadedConfig {
   const abs = path.resolve(configPath);
   if (!existsSync(abs)) {
     throw new ConfigError(
@@ -130,5 +139,5 @@ export function loadConfig(configPath = defaultConfigPath()): LoadedConfig {
   } catch (err) {
     throw new ConfigError(`Config file is not valid JSON: ${abs} (${(err as Error).message})`);
   }
-  return { config: parseConfig(raw), configPath: abs, baseDir: path.dirname(abs) };
+  return { config: parseConfig(raw, now), configPath: abs, baseDir: path.dirname(abs) };
 }

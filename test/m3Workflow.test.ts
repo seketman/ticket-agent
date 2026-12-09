@@ -276,6 +276,19 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     expect(h.app.starts).toEqual([]);
   });
 
+  it("live mode with the owner's unexpired exception (agent.unisolatedShell): the smoke app starts, the use is logged", async () => {
+    const h = await harness({ noSmokeDeps: true });
+    await h.approve(33);
+    h.work.smoke = h.smokeDeps;
+    (h.config as { sandbox: boolean }).sandbox = false;
+    h.config.agent.unisolatedShell = { acceptedRisk: true, until: '2026-01-05' };
+    h.workflow.resumeSmokeTesting();
+    await h.drain();
+    expect(h.store.get('33')!.failedStep ?? null).not.toBe('shell-isolation');
+    expect(h.app.starts.length).toBeGreaterThan(0);
+    expect(h.logger.lines.find((l) => l.event === 'security.unisolated-shell-in-use')).toMatchObject({ data: { ticketId: '33', what: 'app start', until: '2026-01-05' } });
+  });
+
   it('a crash in the transition to OPENING_PR replays from the stored verdict: one run, nothing sent', async () => {
     const h = await harness({ smokes: [passed()] });
     const setState = h.store.setState.bind(h.store);

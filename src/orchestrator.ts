@@ -21,7 +21,9 @@ import { TicketWorktrees } from './adapters/git/worktrees.js';
 import { runTestCommands } from './core/testRunner.js';
 import { assertNoApiKey, ClaudeAuthMonitor, type ClaudeAuthStatus } from './core/claudeAuth.js';
 import { Worker } from './core/worker.js';
-import { type CodeHostDeps, type PreparedRepo, SHELL_NEEDS_SANDBOX, TicketWorkflow } from './core/workflow.js';
+import { type CodeHostDeps, type PreparedRepo, SHELL_NEEDS_SANDBOX, TicketWorkflow, unisolatedShellExpired } from './core/workflow.js';
+import { escapeHtml } from './core/html.js';
+import { activeUnisolatedShell, unisolatedShellNotice, unisolatedShellState } from './core/unisolatedShell.js';
 import { githubRepoOf, protectedRemoteRefusal } from './core/codeHostText.js';
 import { MINUTE_MS } from './core/time.js';
 import type { RunWindow } from './core/runWindow.js';
@@ -194,6 +196,8 @@ export interface OrchestratorDeps {
   workerStopTimeoutMs?: number;
   /** Environment checked for variables that must not be set; defaults to this process's. */
   env?: NodeJS.ProcessEnv;
+  /** Clock for startup decisions (the owner's unisolated-shell exception); defaults to the system clock. */
+  now?: () => Date;
 }
 
 /**
@@ -430,8 +434,17 @@ export function buildWorker({
       return null;
     }
   };
-  // Shell phases are refused in live mode until open item 28 (see SHELL_NEEDS_SANDBOX); said once at startup.
-  if (!config.sandbox) logger.warn('workflow.shell-phases-disabled', { reason: SHELL_NEEDS_SANDBOX });
+  // Shell phases are refused in live mode until open item 28 (see SHELL_NEEDS_SANDBOX), unless the owner's
+  // time-boxed exception (agent.unisolatedShell) is active; either is said once at startup.
+  if (!config.sandbox) {
+    const exception = unisolatedShellState(config, (deps.now ?? (() => new Date()))());
+    if (exception.status === 'active') {
+      logger.warn('security.unisolated-shell', { until: exception.until, reason: unisolatedShellNotice(exception.until) });
+    } else {
+      const ended = exception.status === 'expired' ? ` ${unisolatedShellExpired(exception.until)}` : '';
+      logger.warn('workflow.shell-phases-disabled', { reason: `${SHELL_NEEDS_SANDBOX}${ended}` });
+    }
+  }
   logger.info('workflow.ready', { sandbox: config.sandbox, mailbox: 'local', base: `${remote}/${baseBranch}` });
   return { worker, workflow, mailbox, authMonitor, heartbeat };
 }
@@ -631,10 +644,13 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
       const swept = await built.workflow.sweepResolvedWorktrees();
       if (swept) logger.info('workflow.worktrees-swept', { count: swept });
     }
+    // The owner's time-boxed exception to open item 28, when it is in force (live mode only).
+    const unisolatedShell = activeUnisolatedShell(config, (deps.now ?? (() => new Date()))());
     logger.info('orchestrator.mode', {
       mode: config.sandbox ? 'sandbox' : 'live',
       mailbox: config.mailbox.adapter,
       workflow: built ? 'enabled' : 'disabled',
+      ...(unisolatedShell ? { unisolatedShellUntil: unisolatedShell } : {}),
     });
     if (built) {
       // Startup check; problems are logged and sent as a notice, then re-checked (every 5 min while broken, else daily).
@@ -660,7 +676,11 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
     built?.worker.start();
     if (built && config.schedule.startupEmail) {
       await built.mailbox
-        .notify('startup', `${config.mailbox.subjectPrefix} Running`, `<p>The agent started${config.sandbox ? ' in sandbox mode' : ''}.</p>`)
+        .notify(
+          'startup',
+          `${config.mailbox.subjectPrefix} Running`,
+          `<p>The agent started${config.sandbox ? ' in sandbox mode' : ''}.</p>${unisolatedShell ? `<p>${escapeHtml(unisolatedShellNotice(unisolatedShell))}</p>` : ''}`,
+        )
         .catch((err: unknown) => logger.warn('notify.failed', errorFields(err)));
     }
 

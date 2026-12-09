@@ -54,6 +54,8 @@ interface Options {
   tests?: TestRun[][];
   guardFails?: boolean;
   sandbox?: boolean;
+  /** The owner's time-boxed exception to open item 28 (agent.unisolatedShell), set after parsing (its window is checked against the real load date). */
+  unisolatedShellUntil?: string;
   /** What the test commands do in the worktree besides passing (model-written code runs there). */
   testsSideEffect?: (cwd: string) => void;
 }
@@ -75,8 +77,11 @@ async function harness(opts: Options = {}) {
   raw.workflow.maxReviewRounds = opts.maxReviewRounds ?? 3;
   raw.sandbox = opts.sandbox ?? true;
   const config = parseConfig(raw);
+  if (opts.unisolatedShellUntil) config.agent.unisolatedShell = { acceptedRisk: true, until: opts.unisolatedShellUntil };
   const db = openDatabase(':memory:');
-  const clock = () => MONDAY_10;
+  let current = MONDAY_10;
+  const clock = () => current;
+  const setNow = (d: Date) => (current = d);
   const inbox = new Inbox(db, clock, 3);
   /** crashOn[phase]: which calls (1-based) enqueuing `phase` "crash" (the transition's transaction rolls back). */
   const faults = { crashOn: {} as Record<string, number[]>, syncFails: 0 };
@@ -212,7 +217,7 @@ async function harness(opts: Options = {}) {
   const drain = async (ticks = 4) => {
     for (let i = 0; i < ticks; i++) await worker.tick();
   };
-  return { root, upstream, upstreamDevelop, cloneDir, workspace, config, db, inbox, store, worker, workflow, logger, notes, runs, count, faults, assignees, reply, approve, phases, drain };
+  return { root, upstream, upstreamDevelop, cloneDir, workspace, config, db, inbox, store, worker, workflow, logger, notes, runs, count, faults, assignees, reply, approve, phases, drain, setNow };
 }
 
 describe('M2 workflow: implement → review → fix (real git, scripted model)', () => {
@@ -604,6 +609,48 @@ describe('M2 workflow: implement → review → fix (real git, scripted model)',
     expect(h.count.guard).toBe(0);
     expect(h.store.get('17')!.failedEvent).toMatchObject({ kind: 'phase' });
     expect(h.logger.lines.find((l) => l.event === 'event.failed')!.data).toMatchObject({ error: expect.stringMatching(/open item 28/) });
+  });
+
+  it("live mode with the owner's unexpired exception (agent.unisolatedShell): implement and fix run, each run start says so", async () => {
+    // MONDAY_10 is 2026-01-05 10:00 UTC; the exception lasts to the end of that day.
+    const h = await harness({ sandbox: false, unisolatedShellUntil: '2026-01-05', reviews: [[finding('major')], []] });
+    await h.approve(18);
+    await h.drain();
+    expect(h.store.get('18')!.state).toBe('SMOKE_TESTING');
+    expect(h.count.implement).toBe(1);
+    expect(h.count.fix).toBe(1);
+    expect(h.count.guard).toBe(2);
+    const started = h.logger.lines.filter((l) => l.event === 'run.started' && ['implement', 'fix'].includes(String((l.data as { phase?: unknown }).phase)));
+    expect(started.map((l) => l.data)).toEqual([
+      expect.objectContaining({ phase: 'implement', unisolatedShellUntil: '2026-01-05' }),
+      expect.objectContaining({ phase: 'fix', unisolatedShellUntil: '2026-01-05' }),
+    ]);
+    expect(h.logger.lines.filter((l) => l.event === 'security.unisolated-shell-in-use')).toHaveLength(2);
+    // Other runs do not carry it.
+    expect(h.logger.lines.some((l) => l.event === 'run.started' && (l.data as { phase?: unknown }).phase === 'review' && 'unisolatedShellUntil' in (l.data as object))).toBe(false);
+  });
+
+  it('refuses shell phases once the exception has expired (clock past the end of the until day): blocked at once, naming the end date', async () => {
+    const h = await harness({ sandbox: false, unisolatedShellUntil: '2026-01-05' });
+    h.inbox.recordNewAssignment(workItem(19));
+    await h.worker.tick(); // analyzed on Monday, Gate 1 open
+    h.setNow(new Date('2026-01-06T10:00:00Z')); // approved the next day, inside the run window
+    h.reply(19, 'APPROVE', 'estimate');
+    await h.worker.tick();
+    expect(h.store.get('19')!).toMatchObject({ state: 'BLOCKED', failedStep: 'shell-isolation', previousState: 'IMPLEMENTING' });
+    expect(h.count.implement).toBe(0);
+    expect(h.count.guard).toBe(0);
+    expect(h.logger.lines.find((l) => l.event === 'event.failed')!.data).toMatchObject({
+      error: expect.stringMatching(/open item 28[\s\S]*exception \(agent\.unisolatedShell\) ended on 2026-01-05/),
+    });
+  });
+
+  it('sandbox mode ignores the exception: runs as before, no in-use log', async () => {
+    const h = await harness({ unisolatedShellUntil: '2026-01-05' });
+    await h.approve(20);
+    await h.drain();
+    expect(h.store.get('20')!.state).toBe('SMOKE_TESTING');
+    expect(h.logger.lines.some((l) => l.event === 'security.unisolated-shell-in-use')).toBe(false);
   });
 
   it('blocks after maxReviewRounds rounds with findings; RETRY reuses the stored review and grants new rounds', async () => {
