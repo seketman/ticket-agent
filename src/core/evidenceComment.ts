@@ -16,6 +16,7 @@ import path from 'node:path';
 import { escapeHtml } from './html.js';
 import { boundText, imageType, SCREENSHOT_MAX_BYTES, SCREENSHOT_MAX_COUNT, type SmokeRecord } from './smoke.js';
 import type { WorkItemWriter } from './ports.js';
+import { type SkipReason, trackerText } from './trackerText.js';
 
 /** A screenshot uploaded as an attachment, with where it goes in the comment. */
 export interface EvidenceShot {
@@ -29,7 +30,7 @@ export interface EvidenceShot {
 /** A kept screenshot that is not in the comment, and why. */
 export interface EvidenceSkip {
   file: string;
-  reason: 'too-large' | 'missing' | 'not-an-image' | 'bad-name' | 'too-many';
+  reason: SkipReason;
 }
 
 export interface EvidenceInput {
@@ -41,6 +42,8 @@ export interface EvidenceInput {
   skipped?: readonly EvidenceSkip[];
   /** Sandbox mode: the comment says nothing was sent. */
   sandbox?: boolean;
+  /** The board's language (`language.work`): the comment's fixed text follows it. Default English. */
+  language?: string;
 }
 
 /** Largest screenshot uploaded with the comment; bigger ones are left out with a note. */
@@ -51,37 +54,33 @@ const SHOT_FILE = /^shot-\d{2,3}\.(?:png|jpg|gif)$/;
 
 const HTTP_URL = /^https:\/\//i;
 
-const SKIP_TEXT: Record<EvidenceSkip['reason'], string> = {
-  'too-large': `larger than ${EVIDENCE_SHOT_MAX_BYTES / (1024 * 1024)} MB`,
-  missing: 'file not found in the artifacts folder',
-  'not-an-image': 'not a PNG, JPEG or GIF image',
-  'bad-name': 'unexpected file name',
-  'too-many': `over the limit of ${SCREENSHOT_MAX_COUNT}`,
-};
-
 /**
  * The comment's HTML. Every model-written value (criteria, evidence, issues,
  * captions) is bounded again (boundText: redacted, no control characters, cut)
  * and HTML-escaped; URLs go only into attributes, escaped, and only when they
  * are https. Screenshots are placed under their criterion in criteria
  * order; those with no criterion, or one not in the table, come last.
+ * The fixed text is in `input.language` (trackerText); ids, the HEAD and
+ * URLs are left as they are.
  */
 export function evidenceHtml(input: EvidenceInput): string {
   const e = (s: string) => escapeHtml(boundText(s));
   const { record } = input;
+  const t = trackerText(input.language);
+  const skipText = t.skip(EVIDENCE_SHOT_MAX_BYTES / (1024 * 1024), SCREENSHOT_MAX_COUNT);
   const shots = input.shots.slice(0, SCREENSHOT_MAX_COUNT);
   const tooMany = input.shots.length - shots.length;
   const pr = HTTP_URL.test(input.pr.url)
     ? `<a href="${escapeHtml(input.pr.url)}">#${input.pr.number}</a>`
     : `#${input.pr.number} (<code>${escapeHtml(boundText(input.pr.url))}</code>)`;
   const rows = record.criteria
-    .map((c) => `<tr><td>${e(c.id)}</td><td>${e(c.text)}</td><td><strong>${e(c.status)}</strong></td><td>${e(c.evidence)}</td></tr>`)
+    .map((c) => `<tr><td>${e(c.id)}</td><td>${e(c.text)}</td><td><strong>${e(t.status[c.status] ?? c.status)}</strong></td><td>${e(c.evidence)}</td></tr>`)
     .join('');
   const unverified = record.criteria.filter((c) => c.status === 'not-verified');
   const issues = record.issues.filter((i) => !i.blocking);
   const img = (s: EvidenceShot) =>
     HTTP_URL.test(s.url)
-      ? `<p><img src="${escapeHtml(s.url)}" alt="${e(`${s.criterionId ?? 'Screenshot'}: ${s.caption}`)}"><br>${e(s.caption)}</p>`
+      ? `<p><img src="${escapeHtml(s.url)}" alt="${e(`${s.criterionId ?? t.screenshot}: ${s.caption}`)}"><br>${e(s.caption)}</p>`
       : '';
   const ids = new Set(record.criteria.map((c) => c.id));
   const placed = record.criteria
@@ -91,20 +90,20 @@ export function evidenceHtml(input: EvidenceInput): string {
     })
     .join('');
   const others = shots.filter((s) => s.criterionId === null || !ids.has(s.criterionId));
-  const skipped = [...(input.skipped ?? []), ...(tooMany > 0 ? [{ file: `${tooMany} more`, reason: 'too-many' as const }] : [])];
+  const skipped = [...(input.skipped ?? []), ...(tooMany > 0 ? [{ file: t.more(tooMany), reason: 'too-many' as const }] : [])];
   const notes = [
-    ...skipped.map((s) => `<li>${e(s.file)}: not included (${SKIP_TEXT[s.reason]}).</li>`),
-    ...(record.screenshotsSkipped ? [`<li>${record.screenshotsSkipped} screenshot(s) listed by the run were not kept.</li>`] : []),
+    ...skipped.map((s) => `<li>${e(s.file)}: ${escapeHtml(t.notIncluded(skipText[s.reason]))}</li>`),
+    ...(record.screenshotsSkipped ? [`<li>${escapeHtml(t.notKept(record.screenshotsSkipped))}</li>`] : []),
   ];
   return [
-    '<h3>Acceptance test evidence</h3>',
-    input.sandbox ? '<p><em>Sandbox mode: recorded locally, not sent.</em></p>' : '',
-    `<p>Pull request ${pr} · HEAD tested <code>${escapeHtml(input.head.slice(0, 12))}</code> · Verdict: <strong>${escapeHtml(record.verdict)}</strong> (run ${record.n})</p>`,
-    record.derived ? '<p>No acceptance criteria were found on the ticket or its parent: the criteria below were derived from the description and the approach.</p>' : '',
-    `<table border="1" cellpadding="4"><tr><th>Id</th><th>Criterion</th><th>Status</th><th>Evidence</th></tr>${rows}</table>`,
-    unverified.length ? `<h4>Not verified (check by hand)</h4><ul>${unverified.map((c) => `<li>${e(c.id)}: ${e(c.text)} — ${e(c.evidence)}</li>`).join('')}</ul>` : '',
-    issues.length ? `<h4>Other issues (not blocking)</h4><ul>${issues.map((i) => `<li>${e(i.summary)}</li>`).join('')}</ul>` : '',
-    shots.length ? `<h4>Screenshots</h4>${placed}${others.length ? `${placed ? '<p><strong>Other screenshots</strong></p>' : ''}${others.map(img).join('')}` : ''}` : '<p><em>No screenshot was kept.</em></p>',
+    `<h3>${escapeHtml(t.evidenceHeading)}</h3>`,
+    input.sandbox ? `<p><em>${escapeHtml(t.sandboxNote)}</em></p>` : '',
+    `<p>${escapeHtml(t.pullRequest)} ${pr} · ${escapeHtml(t.headTested)} <code>${escapeHtml(input.head.slice(0, 12))}</code> · ${escapeHtml(t.verdict)}: <strong>${escapeHtml(t.verdicts[record.verdict] ?? record.verdict)}</strong> ${escapeHtml(t.run(record.n))}</p>`,
+    record.derived ? `<p>${escapeHtml(t.derived)}</p>` : '',
+    `<table border="1" cellpadding="4"><tr><th>${escapeHtml(t.columns.id)}</th><th>${escapeHtml(t.columns.criterion)}</th><th>${escapeHtml(t.columns.status)}</th><th>${escapeHtml(t.columns.evidence)}</th></tr>${rows}</table>`,
+    unverified.length ? `<h4>${escapeHtml(t.notVerified)}</h4><ul>${unverified.map((c) => `<li>${e(c.id)}: ${e(c.text)} — ${e(c.evidence)}</li>`).join('')}</ul>` : '',
+    issues.length ? `<h4>${escapeHtml(t.otherIssues)}</h4><ul>${issues.map((i) => `<li>${e(i.summary)}</li>`).join('')}</ul>` : '',
+    shots.length ? `<h4>${escapeHtml(t.screenshots)}</h4>${placed}${others.length ? `${placed ? `<p><strong>${escapeHtml(t.otherScreenshots)}</strong></p>` : ''}${others.map(img).join('')}` : ''}` : `<p><em>${escapeHtml(t.noScreenshot)}</em></p>`,
     notes.length ? `<ul>${notes.join('')}</ul>` : '',
   ].join('');
 }
@@ -168,9 +167,12 @@ export async function postEvidenceComment(args: {
   progress: EvidenceProgress;
   save: (progress: EvidenceProgress) => void;
   sandbox?: boolean;
+  /** The board's language (`language.work`) for the comment and the attachment comments. Default English. */
+  language?: string;
   maxBytes?: number;
 }): Promise<{ outcome: 'posted' | 'unconfirmed'; uploaded: number; skipped: EvidenceSkip[] }> {
   const { writer, workItemId: id, record } = args;
+  const t = trackerText(args.language);
   const progress: EvidenceProgress = { ...args.progress, uploads: [...args.progress.uploads] };
   const save = () => args.save({ ...progress, uploads: [...progress.uploads] });
   const { files, skipped } = evidenceFiles(record, args.maxBytes);
@@ -206,7 +208,7 @@ export async function postEvidenceComment(args: {
     try {
       await writer.addAttachmentRelations(
         id,
-        shots.map((s) => ({ url: s.url, comment: boundText(`Acceptance test ${s.criterionId ?? ''}: ${s.caption}`.replace(/ +:/, ':'), 200) })),
+        shots.map((s) => ({ url: s.url, comment: boundText(t.attachment(s.criterionId ?? '', s.caption), 200) })),
       );
     } catch (err) {
       // Sent before a crash: the relations are most likely there already, and adding one twice is refused.
@@ -221,7 +223,7 @@ export async function postEvidenceComment(args: {
   if (progress.comment !== 'posted') {
     progress.comment = 'sending';
     save();
-    await writer.addHtmlComment(id, evidenceHtml({ record, head: args.head, pr: args.pr, shots, skipped, sandbox: args.sandbox }));
+    await writer.addHtmlComment(id, evidenceHtml({ record, head: args.head, pr: args.pr, shots, skipped, sandbox: args.sandbox, language: args.language }));
     progress.comment = 'posted';
     save();
   }

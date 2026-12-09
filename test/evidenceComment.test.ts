@@ -231,3 +231,59 @@ describe('postEvidenceComment', () => {
     expect(skipped).toEqual([{ file: shots.at(-1)!.file, reason: 'too-many' }]);
   });
 });
+
+describe('evidence comment language (language.work)', () => {
+  const pr = { number: 7, url: 'https://github.com/o/r/pull/7' };
+
+  it('renders the fixed text in Spanish for es, keeping ids, the HEAD and URLs', () => {
+    const html = evidenceHtml({
+      record: record({ derived: true, screenshotsSkipped: 1 }),
+      head: 'f'.repeat(40),
+      pr,
+      shots: [shot('shot-01.png', 'T1', 'filtrado'), shot('shot-02.png', null, 'general')],
+      skipped: [{ file: 'shot-09.png', reason: 'missing' }],
+      sandbox: true,
+      language: 'es',
+    });
+    expect(html).toContain('<h3>Evidencia de la prueba de aceptación</h3>');
+    expect(html).toContain('<em>Modo sandbox: registrado localmente, no enviado.</em>');
+    expect(html).toContain(`Pull request <a href="https://github.com/o/r/pull/7">#7</a> · Commit probado <code>${'f'.repeat(12)}</code> · Resultado: <strong>aprobada</strong> (ejecución 2)`);
+    expect(html).toContain('El ticket y su historia padre no tienen criterios de aceptación: los criterios se derivaron de la descripción y del enfoque aprobado.');
+    expect(html).toContain('<tr><th>Id</th><th>Criterio</th><th>Estado</th><th>Evidencia</th></tr>');
+    expect(html).toContain('<td>T1</td>');
+    expect(html).toContain('<strong>Cumple</strong>');
+    expect(html).toContain('<strong>No verificado</strong>');
+    expect(html).toContain('<h4>No verificados (revisar a mano)</h4>');
+    expect(html).toContain('<h4>Otras observaciones (no bloqueantes)</h4>');
+    expect(html).toContain('<h4>Capturas de pantalla</h4>');
+    expect(html).toContain('<strong>Otras capturas</strong>');
+    expect(html).toContain('alt="Captura: general"');
+    expect(html).toContain('shot-09.png: no incluida (archivo no encontrado en la carpeta de artefactos).');
+    expect(html).toContain('1 captura(s) listada(s) por la ejecución no se conservaron.');
+    for (const english of ['Acceptance test evidence', 'Verdict', 'Criterion', 'Screenshots', 'not included', 'Sandbox mode']) expect(html).not.toContain(english);
+    const none = evidenceHtml({ record: record({ criteria: [{ id: 'T1', text: 'x', status: 'fail', evidence: 'y' }] }), head: 'f'.repeat(40), pr, shots: [], language: 'es' });
+    expect(none).toContain('<strong>No cumple</strong>');
+    expect(none).toContain('<em>No se conservó ninguna captura.</em>');
+  });
+
+  it('uses the primary subtag (es-AR is es) and falls back to English for an unknown language', () => {
+    const args = { record: record(), head: 'f'.repeat(40), pr, shots: [] };
+    expect(evidenceHtml({ ...args, language: 'es-AR' })).toBe(evidenceHtml({ ...args, language: 'es' }));
+    const english = evidenceHtml(args);
+    expect(english).toContain('<h3>Acceptance test evidence</h3>');
+    expect(english).toContain('<strong>pass</strong>');
+    expect(evidenceHtml({ ...args, language: 'en-US' })).toBe(english);
+    expect(evidenceHtml({ ...args, language: 'pt-BR' })).toBe(english);
+    expect(evidenceHtml({ ...args, language: 'constructor' })).toBe(english);
+  });
+
+  it('postEvidenceComment writes the attachment relation comment and the comment in the board language', async () => {
+    const dir = artifacts({ 'shot-01.png': PNG, 'shot-02.png': PNG });
+    const rec = record({ artifactsDir: dir, screenshots: [{ file: 'shot-01.png', criterionId: 'T1', caption: 'filtrado' }, { file: 'shot-02.png', criterionId: null, caption: 'general' }] });
+    const { writer, calls } = fakeWriter();
+    await postEvidenceComment({ writer, workItemId: 9, record: rec, pr, head: rec.head, progress: { uploads: [] }, save: () => {}, language: 'es-AR' });
+    const relations = (calls.find((c) => c[0] === 'relations')![1] as { attachments: Array<{ comment: string }> }).attachments;
+    expect(relations.map((a) => a.comment)).toEqual(['Prueba de aceptación T1: filtrado', 'Prueba de aceptación: general']);
+    expect((calls.find((c) => c[0] === 'comment')![1] as { html: string }).html).toContain('<h3>Evidencia de la prueba de aceptación</h3>');
+  });
+});

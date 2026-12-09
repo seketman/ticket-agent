@@ -136,7 +136,7 @@ node dist/main.js reply <work-item-id> APPROVE
 node dist/main.js reply <work-item-id> "CHANGES Rename the button to Save"
 ```
 
-Right after the merge, before the hours and the Resolved state are written, the agent posts one comment on the work item with the acceptance test evidence: the PR, the HEAD tested, the verdict, the criteria table, the criteria to check by hand, the non-blocking issues and the kept screenshots, uploaded as work item attachments and shown inline under their criterion. It is tried once: a failure is logged (`evidence.comment-failed`) and never holds back the resolution. In sandbox mode the comment and the uploads (names and sizes) are only recorded locally.
+Right after the merge, before the hours and the Resolved state are written, the agent posts one comment on the work item with the acceptance test evidence: the PR, the HEAD tested, the verdict, the criteria table, the criteria to check by hand, the non-blocking issues and the kept screenshots, uploaded as work item attachments and shown inline under their criterion. It is tried once: a failure is logged (`evidence.comment-failed`) and never holds back the resolution. In sandbox mode the comment and the uploads (names and sizes) are only recorded locally. Its fixed text follows the board's language (`language.work`: English or Spanish, English for any other language).
 
 ## Windows: start at logon
 

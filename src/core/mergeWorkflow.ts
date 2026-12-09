@@ -730,6 +730,7 @@ export class MergeWorkflow {
         head: state.merge!.head,
         progress,
         sandbox: config.sandbox,
+        language: config.language.work,
         save: (p) => {
           latest = p;
           save({ evidence: p });
