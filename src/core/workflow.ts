@@ -460,6 +460,8 @@ export class TicketWorkflow {
     const startDate = this.approvalTime(ticket.id, repliedAt, gateSentAt);
     const id = Number(ticket.id);
     // Writes first, state last: a replay after a crash repeats the same writes, never skips them.
+    // Live: the attempt is recorded before anything is sent, so a crash before trackerMode is saved still leaves a trace.
+    if (!config.sandbox) store.markLiveWrites(ticket.id);
     await writer.setState(id, config.workItems.states.active);
     await writer.writeEstimate(id, analysis.estimateHours, startDate);
     transaction(this.deps.db, () => {
@@ -1529,6 +1531,7 @@ export class TicketWorkflow {
         store.saveWork(ticket.id, {
           hostMode: w.hostMode,
           trackerMode: w.trackerMode,
+          liveWrites: w.liveWrites,
           ...(w.pushedHead || w.pr || w.supersededPrs?.length
             ? { pushedHead: w.pushedHead, pr: w.pr, pushBranch: w.pushBranch, branchGeneration: w.branchGeneration, supersededPrs: w.supersededPrs }
             : {}),
@@ -1583,7 +1586,8 @@ export class TicketWorkflow {
       const id = Number(ticket.id);
       const startDate = store.approvalStart(ticket.id);
       if (!startDate) throw new PhaseError('No Start Date is recorded for this ticket, so the Gate 1 writes cannot be redone.', SANDBOX_CARRYOVER_STEP, { blockNow: true });
-      // Idempotent writes, before the state change: a replay repeats them.
+      // Idempotent writes, before the state change: a replay repeats them. The attempt is recorded first (live mode only here).
+      store.markLiveWrites(ticket.id);
       await writer.setState(id, config.workItems.states.active);
       await writer.writeEstimate(id, analysisSchema.parse(ticket.analysis).estimateHours, startDate);
     }

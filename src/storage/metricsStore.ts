@@ -57,10 +57,10 @@ export class MetricsStore {
     private readonly now: () => Date = () => new Date(),
   ) {}
 
-  /** The ticket's model runs, oldest first. */
+  /** The ticket's model runs, oldest first; runs from before a `reset` are left out. */
   runs(ticketId: string): RunSpan[] {
     const rows = this.db
-      .prepare('SELECT phase, started_at, finished_at FROM runs WHERE ticket_id = ? ORDER BY started_at, id')
+      .prepare('SELECT phase, started_at, finished_at FROM runs WHERE ticket_id = ? AND reset_at IS NULL ORDER BY started_at, id')
       .all(ticketId) as Array<{ phase: string; started_at: string; finished_at: string | null }>;
     return rows.map((r) => ({ phase: r.phase, startedAt: r.started_at, finishedAt: r.finished_at }));
   }
@@ -111,6 +111,11 @@ export class MetricsStore {
         loc?.filesChanged ?? null,
         this.now().toISOString(),
       );
+  }
+
+  /** `reset`: forgets a ticket's metrics, so a ticket taken back to the start never calibrates estimates. True when a row was deleted. */
+  delete(ticketId: string): boolean {
+    return Number(this.db.prepare('DELETE FROM ticket_metrics WHERE ticket_id = ?').run(ticketId).changes) === 1;
   }
 
   get(ticketId: string): TicketMetrics | null {

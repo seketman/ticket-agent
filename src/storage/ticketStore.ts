@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { hasColumn } from './db.js';
 import type { TimeRange } from '../core/ports.js';
 import type { SmokeRecord } from '../core/smoke.js';
 
@@ -130,6 +131,13 @@ export interface WorkState {
   hostMode?: 'sandbox' | 'live';
   /** M4: the mode the Gate 1 tracker writes were made in (absent: before M4, treated as sandbox when it matters). */
   trackerMode?: 'sandbox' | 'live';
+  /**
+   * Set before the first live tracker or code-host write of the ticket is attempted (never in sandbox
+   * mode), in its own statement, so a crash or a failed write between the real write and the record of
+   * its mode (trackerMode, hostMode) still leaves a trace. Sticky: `saveWork` never drops it. `reset`
+   * refuses a ticket that carries it.
+   */
+  liveWrites?: boolean;
   /** M4: the ticket's progress came from sandbox mode and was redone live: Gate 2 says the measured hours include the in-window sandbox time. */
   sandboxCarryover?: boolean;
   /**
@@ -341,8 +349,24 @@ export class TicketStore {
     return { branch: row?.branch ?? branch, baseCommit: row?.baseCommit ?? baseCommit };
   }
 
+  /** Replaces the ticket's work state; a `liveWrites` marker already stored is kept whatever `work` says. */
   saveWork(id: string, work: WorkState): void {
-    this.db.prepare('UPDATE tickets SET work = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(work), this.now().toISOString(), id);
+    const json = JSON.stringify(work);
+    this.db
+      .prepare(
+        "UPDATE tickets SET work = CASE WHEN json_extract(work, '$.liveWrites') = 1 THEN json_set(?, '$.liveWrites', json('true')) ELSE ? END, updated_at = ? WHERE id = ?",
+      )
+      .run(json, json, this.now().toISOString(), id);
+  }
+
+  /**
+   * Records that a live tracker or code-host write is about to be attempted (see `WorkState.liveWrites`).
+   * One statement, outside any transaction of the caller's, so it is durable before the write is sent.
+   */
+  markLiveWrites(id: string): void {
+    this.db
+      .prepare("UPDATE tickets SET work = json_set(COALESCE(work, '{}'), '$.liveWrites', json('true')), updated_at = ? WHERE id = ?")
+      .run(this.now().toISOString(), id);
   }
 
   /** Counts a review round that returned findings; returns the new count. */
@@ -363,11 +387,59 @@ export class TicketStore {
     this.db.prepare('DELETE FROM clone_trust').run();
   }
 
-  /** Forgets the ticket's branch, base and work state: the implementation starts again from the current base. */
+  /** Forgets the ticket's branch, base and work state (a `liveWrites` marker stays): the implementation starts again from the current base. */
   resetWork(id: string): void {
     this.db
-      .prepare('UPDATE tickets SET branch = NULL, base_commit = NULL, work = NULL, review_rounds = 0, fix_cycles = 0, owner_changes = 0, updated_at = ? WHERE id = ?')
+      .prepare(
+        "UPDATE tickets SET branch = NULL, base_commit = NULL, work = CASE WHEN json_extract(work, '$.liveWrites') = 1 THEN '{\"liveWrites\":true}' ELSE NULL END, review_rounds = 0, fix_cycles = 0, owner_changes = 0, updated_at = ? WHERE id = ?",
+      )
       .run(this.now().toISOString(), id);
+  }
+
+  /**
+   * `reset` (sandbox only): the ticket back to NEW as if newly assigned. Its analysis, session,
+   * branch, base, work state, counters and block are cleared; its gates (open and answered) and
+   * any legacy range are deleted, so no old gate can be answered and no old answer or approval
+   * is read again; its runs stay for audit and cost, marked `reset_at` so the metrics skip them.
+   * The title and the last-read detail stay (the analysis reads the work item again).
+   * Returns what was cleared. Run it inside the reset's transaction.
+   */
+  resetToStart(id: string): { gates: number; slots: number; runs: number } {
+    const ts = this.now().toISOString();
+    const gates = Number(this.db.prepare('DELETE FROM approvals WHERE ticket_id = ?').run(id).changes);
+    const slots = Number(this.db.prepare('DELETE FROM time_slots WHERE ticket_id = ?').run(id).changes);
+    const runs = Number(this.db.prepare('UPDATE runs SET reset_at = ? WHERE ticket_id = ? AND reset_at IS NULL').run(ts, id).changes);
+    this.db
+      .prepare(
+        `UPDATE tickets SET state = 'NEW', previous_state = NULL, failed_step = NULL, failed_event = NULL, session_id = NULL, analysis = NULL,
+           branch = NULL, base_commit = NULL, work = NULL, review_rounds = 0, fix_cycles = 0, owner_changes = 0, updated_at = ? WHERE id = ?`,
+      )
+      .run(ts, id);
+    return { gates, slots, runs };
+  }
+
+  /** The ticket's gates: how many there are and how many are still open (for `reset`'s summary). */
+  gateCounts(ticketId: string): { total: number; open: number } {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN consumed_at IS NULL THEN 1 ELSE 0 END) AS open FROM approvals WHERE ticket_id = ?')
+      .get(ticketId) as { total: number; open: number | null };
+    return { total: Number(row.total), open: Number(row.open ?? 0) };
+  }
+
+  /** The ticket's runs not yet marked by a `reset` (every run, on a schema from before `runs.reset_at`). */
+  runsSinceReset(ticketId: string): number {
+    const sql = hasColumn(this.db, 'runs', 'reset_at')
+      ? 'SELECT COUNT(*) AS n FROM runs WHERE ticket_id = ? AND reset_at IS NULL'
+      : 'SELECT COUNT(*) AS n FROM runs WHERE ticket_id = ?';
+    return Number((this.db.prepare(sql).get(ticketId) as { n: number }).n);
+  }
+
+  /** The ticket's gates, oldest first: kind, whether answered, and the reply kind (for `reset`'s audit line). */
+  gateSummary(ticketId: string): Array<{ gate: string; consumed: boolean; reply: string | null }> {
+    const rows = this.db
+      .prepare("SELECT gate, consumed_at, json_extract(reply, '$.kind') AS kind FROM approvals WHERE ticket_id = ? ORDER BY id")
+      .all(ticketId) as Array<{ gate: string; consumed_at: string | null; kind: unknown }>;
+    return rows.map((r) => ({ gate: r.gate, consumed: r.consumed_at !== null, reply: typeof r.kind === 'string' ? r.kind : null }));
   }
 
   setTrustedClone(trust: CloneTrust): void {

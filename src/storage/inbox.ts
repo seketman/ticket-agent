@@ -64,6 +64,8 @@ export const WORKFLOW_SOURCE = 'workflow';
 export const PHASE = 'phase';
 /** Source of events re-enqueued by a RETRY reply; source ids are "<ticket>:<block-gate nonce>", unique per RETRY. */
 export const RETRY_SOURCE = 'retry';
+/** Source of the new-assignment events `reset` enqueues (sandbox only); source ids are "<ticket>:<nonce>", unique per reset. */
+export const RESET_SOURCE = 'reset';
 
 /** Longest error message kept in `last_error`. */
 export const MAX_ERROR_CHARS = 2000;
@@ -244,6 +246,59 @@ export class Inbox {
    */
   recordPhase(sourceId: string, payload: unknown): boolean {
     return this.enqueue({ source: WORKFLOW_SOURCE, sourceId, kind: PHASE, payload });
+  }
+
+  /**
+   * `reset`: enqueues a new assignment of a ticket taken back to the start. The work-items
+   * row (source id = the ticket id) stays processed, so the poller's dedupe is untouched;
+   * `sourceId` must be unique per reset. One statement, so callers run it in their transaction.
+   */
+  recordReset(sourceId: string, payload: unknown): boolean {
+    return this.enqueue({ source: RESET_SOURCE, sourceId, kind: NEW_ASSIGNMENT, payload });
+  }
+
+  /** The payload the work-items poller recorded for a ticket's assignment, or null. */
+  assignmentPayload(ticketId: string): unknown {
+    const row = this.db.prepare('SELECT payload FROM inbox WHERE source = ? AND source_id = ?').get(WORK_ITEMS_SOURCE, ticketId) as
+      | { payload: string }
+      | undefined;
+    return row ? JSON.parse(row.payload) : null;
+  }
+
+  /**
+   * Every event about a ticket not processed yet (waiting, leased or dead-lettered), whatever
+   * its source (RETRY and reset re-enqueues included): its new assignment, its phases, and the
+   * replies to its gates (read from `approvals`, so call it before the gates are deleted).
+   */
+  unprocessedForTicket(ticketId: string): InboxEvent[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM inbox WHERE processed_at IS NULL AND (
+             (kind = ? AND CAST(json_extract(payload, '$.id') AS TEXT) = ?)
+             OR (kind = ? AND CAST(json_extract(payload, '$.ticketId') AS TEXT) = ?)
+             OR (kind = ? AND json_extract(payload, '$.nonce') IN (SELECT nonce FROM approvals WHERE ticket_id = ?))
+           ) ORDER BY id`,
+        )
+        .all(NEW_ASSIGNMENT, ticketId, PHASE, ticketId, GATE_REPLY, ticketId) as unknown as InboxRow[]
+    ).map(toEvent);
+  }
+
+  /**
+   * `reset`: marks events done without handling them. The rows stay, as dedupe keys and for
+   * audit, and are never handed out again; a dead letter among them counts as reported, so
+   * it never blocks the ticket later. Returns how many were discarded.
+   */
+  discard(ids: readonly number[]): number {
+    const ts = this.now().toISOString();
+    const stmt = this.db.prepare(
+      `UPDATE inbox SET processed_at = ?, lease_until = NULL,
+         dead_handled_at = CASE WHEN dead_at IS NOT NULL THEN COALESCE(dead_handled_at, ?) ELSE dead_handled_at END
+       WHERE id = ? AND processed_at IS NULL`,
+    );
+    let n = 0;
+    for (const id of ids) n += Number(stmt.run(ts, ts, id).changes);
+    return n;
   }
 
   /** True when a phase event for the ticket is still to be handled (claimed or not, not dead). */

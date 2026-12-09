@@ -155,6 +155,13 @@ export class TicketWorktrees {
     throw new Error(`git rev-parse failed (exit ${res.code}): ${excerpt(res.stderr)}`);
   }
 
+  /** The commit the clone's branch points at; null when there is no such branch, the clone is missing or unreadable. */
+  async branchHead(branch: string): Promise<string | null> {
+    if (!existsSync(path.join(this.opts.cloneDir, '.git'))) return null;
+    const res = await this.probe(['-C', this.opts.cloneDir, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]);
+    return res.code === 0 ? res.stdout.trim() || null : null;
+  }
+
   /**
    * True only when the clone is missing (no `.git`) or half-made by the rule
    * AgentClone uses to delete and re-clone it (`HALF_MADE_STDERR` from

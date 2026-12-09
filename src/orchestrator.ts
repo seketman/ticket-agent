@@ -234,6 +234,20 @@ export function gitEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return { ...base, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_CONFIG_NOSYSTEM: '1' };
 }
 
+/**
+ * The ticket worktrees of the agent's clone, as the workflow and `reset` use them: git without
+ * prompts and without the `env:` secrets, and the base and protected branches never deleted.
+ */
+export function ticketWorktrees(config: Config, paths: DataPaths, run: ProcessRunner, logger: Logger): TicketWorktrees {
+  const gitEnv = gitEnvironment(childEnv(secretRefs(config)));
+  const { remote, baseBranch, protectedBranches } = config.codeHost.git;
+  return new TicketWorktrees(
+    (command, args, options = {}) => run(command, args, { ...options, env: gitEnv }),
+    { cloneDir: paths.clone, worktreesDir: paths.worktrees, workspaceRoot: paths.workspace, remote: remote ?? '', protectedBranches: [baseBranch, ...protectedBranches] },
+    logger,
+  );
+}
+
 export interface BuildWorkerInput {
   config: Config;
   baseDir: string;
@@ -316,11 +330,7 @@ export function buildWorker({
     },
     logger,
   );
-  const worktrees = new TicketWorktrees(
-    (command, args, options = {}) => baseRun(command, args, { ...options, env: gitEnv }),
-    { cloneDir: paths.clone, worktreesDir: paths.worktrees, workspaceRoot: paths.workspace, remote, protectedBranches: [baseBranch, ...config.codeHost.git.protectedBranches] },
-    logger,
-  );
+  const worktrees = ticketWorktrees(config, paths, baseRun, logger);
   // Layer 2 of the push block: model runs and the tests they wrote get no credentials and no credential helper.
   const modelEnv = modelEnvironment(childEnv(secretRefs(config)));
   const guard: RunGuard = {

@@ -26,6 +26,7 @@ import { localMailboxPaths, writeLocalReply } from './adapters/local/mailbox.js'
 import { SandboxWorkItemWriter } from './adapters/sandbox/workItemWriter.js';
 import { SandboxCodeHost } from './adapters/sandbox/codeHost.js';
 import { DpapiSecretBackend } from './secrets/dpapi.js';
+import { runResetCommand } from './resetCommand.js';
 import { openDatabase, openDatabaseReadOnly } from './storage/db.js';
 import { Inbox } from './storage/inbox.js';
 import { MetricsStore } from './storage/metricsStore.js';
@@ -46,16 +47,20 @@ Commands:
   reply <id> <text>   Answer the open gate of work item <id> (local mailbox only), e.g. "reply 123 APPROVE";
                       use "-" as the text to read a multi-line reply from stdin
   status              List the tickets the agent knows, their open gates, metrics and sandbox writes; changes nothing
+  reset <id> [--yes]  Sandbox mode only, with the agent stopped: take work item <id> back to the start, as if newly
+                      assigned, so the next start analyzes it again and sends a new Gate 1. Without --yes it only
+                      prints what would be removed (dry run)
 
 Options:
   --config <path>     Config file (default: $TICKET_AGENT_CONFIG or ./config.local.json)
+  --yes               With reset: do it (default: dry run)
 `;
 
 async function main(argv: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
-    options: { config: { type: 'string' }, help: { type: 'boolean', short: 'h' } },
+    options: { config: { type: 'string' }, help: { type: 'boolean', short: 'h' }, yes: { type: 'boolean' } },
   });
   const [command, ...rest] = positionals;
   if (values.help || !command) {
@@ -73,6 +78,8 @@ async function main(argv: string[]): Promise<number> {
       return reply(configPath, rest);
     case 'status':
       return status(configPath);
+    case 'reset':
+      return reset(configPath, rest, values.yes === true);
     case 'secret':
       if (rest[0] === 'set' && rest[1]) return setSecret(configPath, rest[1]);
       process.stderr.write('Usage: ticket-agent secret set <name>\n');
@@ -126,6 +133,20 @@ async function reply(configPath: string, args: string[]): Promise<number> {
   } finally {
     db.close();
   }
+}
+
+/** Sandbox only, with the agent stopped: a ticket back to the start (dry run unless `apply`). */
+async function reset(configPath: string, args: string[], apply: boolean): Promise<number> {
+  const [id, ...extra] = args;
+  if (!id || !/^\d+$/.test(id) || extra.length) {
+    process.stderr.write('Usage: ticket-agent reset <work-item-id> [--yes]   (without --yes: dry run)\n');
+    return 1;
+  }
+  const { config, baseDir } = loadConfig(configPath);
+  return runResetCommand(config, baseDir, id, apply, {
+    out: (text) => process.stdout.write(text),
+    err: (text) => process.stderr.write(text),
+  });
 }
 
 const describeMode = (config: Config) =>

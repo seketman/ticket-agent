@@ -11,6 +11,13 @@ export interface SandboxCodeHostWrite {
   recordedAt: string;
 }
 
+/** One ticket's records in the sandbox code host (see `recordsFor`). */
+export interface SandboxTicketRecords {
+  prs: number[];
+  branches: string[];
+  writeIds: number[];
+}
+
 interface RawPr {
   number: number;
   head_branch: string;
@@ -116,6 +123,34 @@ export class SandboxCodeHost implements CodeHostOperations {
     this.db
       .prepare('INSERT INTO sandbox_issues (repo, number, body, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(repo, number) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at')
       .run(repo, issueNumber, body, this.stamp());
+  }
+
+  /**
+   * `reset`: one ticket's simulated records. Its PRs are the ones whose head branch it owns
+   * (`ownsBranch`) plus `prNumbers`; its branches are the pushed ones it owns plus the PRs'
+   * heads; its writes are those whose target names one of them. Issue edits are not included:
+   * the tracking issue is shared by every ticket.
+   */
+  recordsFor(ownsBranch: (branch: string) => boolean, prNumbers: readonly number[] = []): SandboxTicketRecords {
+    const prs = (this.db.prepare('SELECT number, head_branch FROM sandbox_pull_requests ORDER BY number').all() as Array<{ number: number; head_branch: string }>)
+      .filter((r) => ownsBranch(r.head_branch) || prNumbers.includes(Number(r.number)));
+    const pushed = (this.db.prepare('SELECT branch FROM sandbox_branches ORDER BY branch').all() as Array<{ branch: string }>).map((r) => r.branch);
+    const branches = [...new Set([...pushed.filter(ownsBranch), ...prs.map((r) => r.head_branch)])].sort();
+    const targets = new Set([...branches.map((b) => `branch ${b}`), ...prs.map((r) => `pr #${r.number}`)]);
+    return {
+      prs: prs.map((r) => Number(r.number)),
+      branches,
+      writeIds: this.list()
+        .filter((w) => targets.has(w.target))
+        .map((w) => w.id),
+    };
+  }
+
+  /** `reset`: deletes the records `recordsFor` returned, so a re-run neither finds nor reuses them. */
+  forget(records: SandboxTicketRecords): void {
+    for (const n of records.prs) this.db.prepare('DELETE FROM sandbox_pull_requests WHERE number = ?').run(n);
+    for (const b of records.branches) this.db.prepare('DELETE FROM sandbox_branches WHERE branch = ?').run(b);
+    for (const id of records.writeIds) this.db.prepare('DELETE FROM sandbox_code_host_writes WHERE id = ?').run(id);
   }
 
   /** Every recorded write, oldest first. */

@@ -57,6 +57,11 @@ export class SandboxWorkItemWriter implements WorkItemWriter {
     }));
   }
 
+  /** `reset`: deletes a ticket's recorded writes, so `status` shows only those of the new run. Returns how many. */
+  forget(ticketId: string): number {
+    return Number(this.db.prepare('DELETE FROM sandbox_writes WHERE ticket_id = ?').run(ticketId).changes);
+  }
+
   private record(id: number, operation: string, payload: Record<string, unknown>): void {
     this.db
       .prepare('INSERT INTO sandbox_writes (ticket_id, operation, payload, recorded_at) VALUES (?, ?, ?, ?)')

@@ -7,8 +7,8 @@
  * `MergeHost`.
  */
 import { transaction } from '../storage/db.js';
-import type { TicketRow, WorkState } from '../storage/ticketStore.js';
-import { errorFields } from '../logging/logger.js';
+import type { TicketRow, TicketStore, WorkState } from '../storage/ticketStore.js';
+import { errorFields, type Logger } from '../logging/logger.js';
 import { excerpt } from '../logging/redact.js';
 import { WorktreeRefusal } from '../adapters/git/worktrees.js';
 import { abortableSleep, HOUR_MS, MINUTE_MS, SECOND_MS } from './time.js';
@@ -107,6 +107,59 @@ const CHANGE_REQUEST_MAX = 8_000;
 /** Worktree removal at RESOLVED (Windows may hold files for a moment): attempts and the first wait, doubling. */
 const REMOVE_ATTEMPTS = 3;
 const REMOVE_RETRY_MS = SECOND_MS;
+
+/**
+ * Removes a ticket's worktree and its local branch from the agent's clone (at
+ * RESOLVED, and by `reset`). The branch leaves the clone's trusted state
+ * first, so its deletion is never taken for an isolation problem. Retried
+ * with backoff (Windows may hold files for a moment); a refusal by the
+ * removal's own safety check (an unsafe or protected branch, a path outside
+ * the worktrees) is not retried. Never throws: a failure is logged and
+ * returned with its reason, and the branch's trusted ref is restored (the
+ * branch is still there). No branch recorded: nothing to remove.
+ */
+export async function removeTicketWorktree(
+  store: Pick<TicketStore, 'trustedClone' | 'setTrustedClone'>,
+  worktrees: Pick<WorkDeps['worktrees'], 'remove'>,
+  ticketId: string,
+  branch: string | null,
+  logger: Pick<Logger, 'warn'>,
+  ch?: Pick<CodeHostDeps, 'sleep' | 'signal'>,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (!branch) return { ok: true };
+  const ref = `refs/heads/${branch}`;
+  const trusted = store.trustedClone();
+  const trustedSha = trusted?.refs[ref];
+  if (trusted && trustedSha !== undefined) {
+    const refs = { ...trusted.refs };
+    delete refs[ref];
+    store.setTrustedClone({ ...trusted, refs });
+  }
+  // A failed removal leaves the branch in the clone: its trusted ref comes back, so the next
+  // comparison does not take the branch for a new ref nobody vouched for.
+  const failed = (reason: string): { ok: false; reason: string } => {
+    const now = store.trustedClone();
+    if (trustedSha !== undefined && now && !(ref in now.refs)) store.setTrustedClone({ ...now, refs: { ...now.refs, [ref]: trustedSha } });
+    return { ok: false, reason };
+  };
+  const sleep = ch?.sleep ?? abortableSleep;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await worktrees.remove(ticketId, branch);
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof WorktreeRefusal) {
+        logger.warn('worktree.remove-refused', { ticketId, ...errorFields(err) });
+        return failed(err.message);
+      }
+      if (attempt >= REMOVE_ATTEMPTS) {
+        logger.warn('worktree.remove-failed', { ticketId, attempt, ...errorFields(err) });
+        return failed(err instanceof Error ? err.message : String(err));
+      }
+      await sleep(REMOVE_RETRY_MS * 2 ** (attempt - 1), ch?.signal);
+    }
+  }
+}
 /** How much of an unexpected gh login is quoted in logs and emails. */
 const LOGIN_EXCERPT_MAX = 60;
 
@@ -597,6 +650,7 @@ export class MergeWorkflow {
       // The owner check runs before every tracker write; the merge may have taken a while.
       detail = await this.ownedWhileMerging(ticket);
       const id = Number(ticket.id);
+      if (!config.sandbox) store.markLiveWrites(ticket.id);
       try {
         await writer.logCompletedWork(id, state.merge!.hours);
       } catch (err) {
@@ -787,32 +841,7 @@ export class MergeWorkflow {
    */
   async removeWorktree(ticketId: string, work: WorkDeps, ch?: Pick<CodeHostDeps, 'sleep' | 'signal'>): Promise<boolean> {
     const { store, logger } = this.deps;
-    const branch = store.get(ticketId)!.branch;
-    if (!branch) return true;
-    const trusted = store.trustedClone();
-    if (trusted && `refs/heads/${branch}` in trusted.refs) {
-      const refs = { ...trusted.refs };
-      delete refs[`refs/heads/${branch}`];
-      store.setTrustedClone({ ...trusted, refs });
-    }
-    const sleep = ch?.sleep ?? abortableSleep;
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await work.worktrees.remove(ticketId, branch);
-        return true;
-      } catch (err) {
-        if (err instanceof WorktreeRefusal) {
-          // Its own safety check refused (an unsafe or protected branch, a path outside the worktrees): a retry cannot fix it.
-          logger.warn('worktree.remove-refused', { ticketId, ...errorFields(err) });
-          return false;
-        }
-        if (attempt >= REMOVE_ATTEMPTS) {
-          logger.warn('worktree.remove-failed', { ticketId, attempt, ...errorFields(err) });
-          return false;
-        }
-        await sleep(REMOVE_RETRY_MS * 2 ** (attempt - 1), ch?.signal);
-      }
-    }
+    return (await removeTicketWorktree(store, work.worktrees, ticketId, store.get(ticketId)!.branch, logger, ch)).ok;
   }
 
   /**
@@ -889,6 +918,8 @@ export class MergeWorkflow {
         { blockNow: true },
       );
     }
+    // Live: the attempt is recorded before anything is sent, so a crash before hostMode is saved still leaves a trace.
+    if (!config.sandbox) this.deps.store.markLiveWrites(ticket.id);
     try {
       return await fn();
     } catch (err) {

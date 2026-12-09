@@ -165,6 +165,11 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (repo, number)
   );
   `,
+  // `reset` (sandbox only): a ticket taken back to the start keeps its earlier runs for audit and cost, marked here;
+  // the metrics skip them, so the next completion measures only the work after the reset.
+  `
+  ALTER TABLE runs ADD COLUMN reset_at TEXT;
+  `,
 ];
 
 export function openDatabase(file: string): DatabaseSync {
@@ -211,15 +216,16 @@ export const SCHEMA_VERSION = MIGRATIONS.length;
  * Opens the state database read-only, for views such as `status`: nothing is
  * migrated or written. Refuses a missing database and one whose schema is not
  * exactly this build's (older: start the agent once to migrate it; newer:
- * upgrade this build).
+ * upgrade this build); with `allowOlder`, an older one is opened as it is.
  */
-export function openDatabaseReadOnly(file: string): DatabaseSync {
+export function openDatabaseReadOnly(file: string, options: { allowOlder?: boolean } = {}): DatabaseSync {
   if (!existsSync(file)) throw new Error(`No state database at "${file}" yet: the agent has not run.`);
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     db.exec('PRAGMA busy_timeout = 5000;');
-    const { user_version: v } = db.prepare('PRAGMA user_version').get() as { user_version: number };
-    if (v !== SCHEMA_VERSION) {
+    const v = schemaVersion(db);
+    // `allowOlder`: a reader that copes with an older schema itself (the `reset` dry run).
+    if (v > SCHEMA_VERSION || (v < SCHEMA_VERSION && !options.allowOlder)) {
       throw new Error(
         v < SCHEMA_VERSION
           ? `The state database is at schema version ${v}, older than this build (${SCHEMA_VERSION}). Start the agent once to migrate it, then retry.`
@@ -231,6 +237,16 @@ export function openDatabaseReadOnly(file: string): DatabaseSync {
     throw err;
   }
   return db;
+}
+
+/** The schema version a database is at (`PRAGMA user_version`). */
+export function schemaVersion(db: DatabaseSync): number {
+  return Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+}
+
+/** True when `table` has `column` (a reader of an older schema checks before using a newer column). */
+export function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
+  return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === column);
 }
 
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
