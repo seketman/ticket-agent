@@ -63,7 +63,7 @@ export const CODE_HOST_IDENTITY_STEP = 'code-host-identity';
 export const CODE_HOST_AUTH_STEP = 'code-host-auth';
 /** M4: a push target is protected (a protected remote, the base or a protected branch): refused at once. */
 export const PROTECTED_REMOTE_STEP = 'protected-remote';
-/** M4: the PR's head is not the commit that was reviewed and smoke-tested: not merged (blocked at once). */
+/** M4: the PR's head is not the commit that was reviewed and acceptance-tested: not merged (blocked at once). */
 export const PR_HEAD_MISMATCH_STEP = 'pr-head-mismatch';
 /** M4: the PR's head branch or base branch is not the ticket's: not merged (blocked at once). */
 export const PR_TARGET_MISMATCH_STEP = 'pr-target-mismatch';
@@ -747,8 +747,8 @@ export class MergeWorkflow {
       logger.error('merge.head-mismatch', { ticketId: ticket.id, pr: prNumber, expected: head, actual: pr.headSha, merged: pr.state === 'merged' });
       throw new PhaseError(
         pr.state === 'merged'
-          ? `Pull request #${prNumber} is already merged, but with head ${pr.headSha.slice(0, 12)}, not ${head.slice(0, 12)}, the commit that was reviewed and smoke-tested: someone merged other code. Check it by hand; the tracker was not updated.`
-          : `The head of pull request #${prNumber} is ${pr.headSha.slice(0, 12)}, not ${head.slice(0, 12)}, the commit that was reviewed and smoke-tested: it was not merged. Find out what was pushed to ${pr.headBranch}, restore it to ${head.slice(0, 12)}, then reply RETRY.`,
+          ? `Pull request #${prNumber} is already merged, but with head ${pr.headSha.slice(0, 12)}, not ${head.slice(0, 12)}, the commit that was reviewed and acceptance-tested: someone merged other code. Check it by hand; the tracker was not updated.`
+          : `The head of pull request #${prNumber} is ${pr.headSha.slice(0, 12)}, not ${head.slice(0, 12)}, the commit that was reviewed and acceptance-tested: it was not merged. Find out what was pushed to ${pr.headBranch}, restore it to ${head.slice(0, 12)}, then reply RETRY.`,
         PR_HEAD_MISMATCH_STEP,
         { blockNow: true },
       );

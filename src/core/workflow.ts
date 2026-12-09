@@ -1009,7 +1009,7 @@ export class TicketWorkflow {
     const review = state.review;
     if (!review) throw new PhaseError('No stored review to fix.', 'fix');
     const smoke = state.fixSource === 'smoke' ? state.smoke : undefined;
-    if (state.fixSource === 'smoke' && !smoke) throw new PhaseError('No stored smoke result to fix.', 'fix');
+    if (state.fixSource === 'smoke' && !smoke) throw new PhaseError('No stored acceptance test result to fix.', 'fix');
     const owner = state.fixSource === 'owner' ? state.ownerChange : undefined;
     if (state.fixSource === 'owner' && !owner) throw new PhaseError('No stored change request to apply.', 'fix');
     if (!state.fixedHead) {
@@ -1122,7 +1122,7 @@ export class TicketWorkflow {
       // Only reviewed code is smoke-tested.
       logger.warn('smoke.not-reviewed', { ticketId: ticket.id, head, reviewed: review?.head ?? null });
       transaction(this.deps.db, () => {
-        mustHold(store.setState(ticket.id, 'REVIEWING', 'SMOKE_TESTING'), 'Smoke');
+        mustHold(store.setState(ticket.id, 'REVIEWING', 'SMOKE_TESTING'), 'Acceptance test');
         this.enqueuePhase(ticket.id, 'review');
       });
       return;
@@ -1139,12 +1139,12 @@ export class TicketWorkflow {
         ticket.id,
         SMOKE_LIMIT_STEP,
         { kind: PHASE, payload },
-        `The smoke test still fails after ${fresh.fixCycles} fix cycle(s) (workflow.maxFixCycles = ${config.workflow.maxFixCycles}). Failed criteria: ${boundText(failed.join(', ')) || 'none'}; blocking issues: ${boundText(record.issues.filter((i) => i.blocking).map((i) => i.summary).join(' | ')) || 'none'}. Artifacts: ${record.artifactsDir}. Reply RETRY to allow another ${config.workflow.maxFixCycles} cycle(s).`,
+        `The acceptance test still fails after ${fresh.fixCycles} fix cycle(s) (workflow.maxFixCycles = ${config.workflow.maxFixCycles}). Failed criteria: ${boundText(failed.join(', ')) || 'none'}; blocking issues: ${boundText(record.issues.filter((i) => i.blocking).map((i) => i.summary).join(' | ')) || 'none'}. Artifacts: ${record.artifactsDir}. Reply RETRY to allow another ${config.workflow.maxFixCycles} cycle(s).`,
       );
       return;
     }
     transaction(this.deps.db, () => {
-      mustHold(store.setState(ticket.id, 'FIXING', 'SMOKE_TESTING'), 'Smoke');
+      mustHold(store.setState(ticket.id, 'FIXING', 'SMOKE_TESTING'), 'Acceptance test');
       store.addFixCycle(ticket.id);
       store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, fixSource: 'smoke', smokeFixCycle: fresh.fixCycles + 1, fixFrom: undefined, fixedHead: undefined });
       this.enqueuePhase(ticket.id, 'fix');
@@ -1299,7 +1299,7 @@ export class TicketWorkflow {
     let aborted = outcome.aborted;
     if (!report.ok) {
       this.writeArtifacts(ticket.id, dir, { head, n, error: 'the app could not be stopped', report }, outcome.outputs, null);
-      const msg = `The app could not be stopped after the smoke run (${describeStop(report)}). Model-written code may still be running: end those processes, then reply RETRY.`;
+      const msg = `The app could not be stopped after the acceptance test (${describeStop(report)}). Model-written code may still be running: end those processes, then reply RETRY.`;
       throw await this.blockingError(ticket, 'smoke', aborted, 'app-orphan', msg);
     }
     this.clearAppProcesses(ticket.id);
@@ -1308,9 +1308,9 @@ export class TicketWorkflow {
     aborted = aborted || deps.signal?.aborted === true;
     if (runError) throw runError;
     if (run!.result.killFailed) {
-      throw await this.blockingError(ticket, 'smoke', aborted, ORPHAN_STEP, 'The smoke run\'s process could not be killed and may still be driving the browser. Make sure no model process of this ticket is still running, then reply RETRY.');
+      throw await this.blockingError(ticket, 'smoke', aborted, ORPHAN_STEP, 'The acceptance test\'s model process could not be killed and may still be driving the browser. Make sure no model process of this ticket is still running, then reply RETRY.');
     }
-    if (aborted) throw new PhaseError(run!.error ?? 'smoke run was aborted', 'smoke');
+    if (aborted) throw new PhaseError(run!.error ?? 'acceptance test run was aborted', 'smoke');
     if (run!.error !== null) {
       this.writeArtifacts(ticket.id, dir, { head, n, error: run!.error }, outcome.outputs, null);
       throw new PhaseError(run!.error, 'smoke');
@@ -1333,7 +1333,7 @@ export class TicketWorkflow {
     for (const c of shots.copied) logger.info('smoke.screenshot-copied', { ticketId: ticket.id, file: c.file });
     for (const k of shots.skipped) logger.warn('smoke.screenshot-skipped', { ticketId: ticket.id, reason: k.reason });
     const crashed = exited.map((e) => ({
-      summary: `The app process "${e.name}" exited (code ${e.code}) during the smoke test: ${excerpt(outputs.find((o) => o.kind === 'start' && o.name === e.name)?.tail ?? '', CRASH_OUTPUT_CHARS)}`,
+      summary: `The app process "${e.name}" exited (code ${e.code}) during the acceptance test: ${excerpt(outputs.find((o) => o.kind === 'start' && o.name === e.name)?.tail ?? '', CRASH_OUTPUT_CHARS)}`,
       blocking: true,
       criterionId: null,
     }));
@@ -1352,7 +1352,7 @@ export class TicketWorkflow {
     if (verdict === 'unverified') {
       const why = data.criteria.map((c) => `${c.id}: ${c.evidence}`).join(' | ');
       throw new PhaseError(
-        excerpt(`The smoke test could not verify any criterion (${why || 'no criteria returned'}). Prepare what is missing (e.g. data in the development database), then reply RETRY.`, APP_OUTPUT_EXCERPT_CHARS),
+        excerpt(`The acceptance test could not verify any criterion (${why || 'no criteria returned'}). Prepare what is missing (e.g. data in the development database), then reply RETRY.`, APP_OUTPUT_EXCERPT_CHARS),
         'smoke-unverified',
         { blockNow: true },
       );
@@ -1416,7 +1416,7 @@ export class TicketWorkflow {
       return;
     }
     transaction(this.deps.db, () => {
-      mustHold(store.setState(ticket.id, 'OPENING_PR', 'SMOKE_TESTING'), 'Smoke');
+      mustHold(store.setState(ticket.id, 'OPENING_PR', 'SMOKE_TESTING'), 'Acceptance test');
       this.enqueuePhase(ticket.id, 'pr');
     });
     logger.info('ticket.smoke-passed', { ticketId: ticket.id, head: record.head, n: record.n });
@@ -1582,7 +1582,7 @@ export class TicketWorkflow {
         t.id,
         SANDBOX_CARRYOVER_STEP,
         { kind: PHASE, payload: { ticketId: t.id, phase: 'pr' } satisfies PhasePayload },
-        `#${t.id} was worked in sandbox mode: its Gate 1 tracker writes${t.work.pushedHead ? ', push' : ''}${t.work.pr ? `, pull request #${t.work.pr.number}` : ''}${t.work.merge?.mergeSha ? ' and merge' : ''} existed only in the sandbox, and nothing exists on GitHub. Reply RETRY to redo them for real: the tracker writes of Gate 1 (if they were only recorded), the push of the reviewed and smoke-tested commit, a real pull request and a new Gate 2.`,
+        `#${t.id} was worked in sandbox mode: its Gate 1 tracker writes${t.work.pushedHead ? ', push' : ''}${t.work.pr ? `, pull request #${t.work.pr.number}` : ''}${t.work.merge?.mergeSha ? ' and merge' : ''} existed only in the sandbox, and nothing exists on GitHub. Reply RETRY to redo them for real: the tracker writes of Gate 1 (if they were only recorded), the push of the reviewed and acceptance-tested commit, a real pull request and a new Gate 2.`,
       );
       if (blocked) n++;
     }

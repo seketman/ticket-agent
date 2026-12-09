@@ -306,5 +306,5 @@ export function formatMetrics(m: TicketMetrics): string {
   const loc = m.loc
     ? `LOC prod +${m.loc.prodAdded}/-${m.loc.prodDeleted}, test +${m.loc.testAdded}/-${m.loc.testDeleted}, ${m.loc.filesChanged} file(s)`
     : 'LOC unknown';
-  return `metrics: estimate ${est}, elapsed ${h(m.elapsedMs)} (analyze ${h(m.analyzeMs)}, owner wait ${h(m.gateWaitMs)}, implement loop ${h(m.implementLoopMs)} (window ${h(m.implementWindowMs)}), smoke ${h(m.smokeMs)}); ${loc}`;
+  return `metrics: estimate ${est}, elapsed ${h(m.elapsedMs)} (analyze ${h(m.analyzeMs)}, owner wait ${h(m.gateWaitMs)}, implement loop ${h(m.implementLoopMs)} (window ${h(m.implementWindowMs)}), acceptance test ${h(m.smokeMs)}); ${loc}`;
 }

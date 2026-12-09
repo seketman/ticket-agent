@@ -287,7 +287,7 @@ describe('ticket metrics: calibration in the analyze prompt and the status line'
 
   it('formats one status line with estimate, elapsed, phases and LOC', () => {
     expect(formatMetrics(metrics)).toBe(
-      'metrics: estimate 7.5 h, elapsed 0.87 h (analyze 0.02 h, owner wait 0.14 h, implement loop 0.15 h (window 0.65 h), smoke 0.05 h); LOC prod +40/-3, test +25/-0, 4 file(s)',
+      'metrics: estimate 7.5 h, elapsed 0.87 h (analyze 0.02 h, owner wait 0.14 h, implement loop 0.15 h (window 0.65 h), acceptance test 0.05 h); LOC prod +40/-3, test +25/-0, 4 file(s)',
     );
     expect(formatMetrics({ ...metrics, estimateHours: null, implementLoopMs: null, loc: null })).toContain('estimate ?, elapsed 0.87 h');
     expect(formatMetrics({ ...metrics, loc: null })).toContain('LOC unknown');

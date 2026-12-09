@@ -42,7 +42,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     expect(h.app.starts).toEqual([dir]);
     expect(h.app.stops).toBe(1);
     // The browser run: in the worktree, --chrome with the origin, no shell, no writes.
-    const req = h.runs.find((r) => r.prompt.startsWith('You are smoke testing'))!;
+    const req = h.runs.find((r) => r.prompt.startsWith('You are acceptance testing'))!;
     expect(req).toMatchObject({ cwd: dir, chrome: true, browserOrigin: 'https://localhost:3000', maxTurns: h.config.workflow.maxTurns.smoke, timeoutMs: 45 * 60_000 });
     expect(req.allowShell).toBeUndefined();
     expect(req.disallowedTools).toEqual(expect.arrayContaining(['Bash', 'Write', 'mcp__claude-in-chrome__javascript_tool']));
@@ -90,7 +90,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     expect(t.fixCycles).toBe(1);
     expect(h.phases()).toEqual(['analyze', 'implement', 'review', 'smoke', 'fix', 'review', 'smoke']);
     const fix = h.runs.find((r) => r.prompt.startsWith('You are fixing'))!;
-    expect(fix.prompt).toContain('failed smoke test (fix cycle 1)');
+    expect(fix.prompt).toContain('failed acceptance test (fix cycle 1)');
     expect(fix.prompt).toContain('Still shows 10 rows');
     expect(fix.prompt).toContain('Save button throws');
     expect(h.app.starts).toHaveLength(2);
@@ -193,7 +193,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     await h.approve(16);
     const t = h.store.get('16')!;
     expect(h.phases()).toEqual(['analyze', 'implement', 'review', 'smoke', 'fix', 'review', 'smoke']);
-    expect(h.runs.find((r) => r.prompt.startsWith('You are fixing'))!.prompt).toContain('exited (code 134) during the smoke test');
+    expect(h.runs.find((r) => r.prompt.startsWith('You are fixing'))!.prompt).toContain('exited (code 134) during the acceptance test');
     expect(t).toMatchObject({ state: 'OPENING_PR', fixCycles: 1 });
     expect(h.events()).toEqual(expect.arrayContaining(['app.exited', 'smoke.verdict-mismatch']));
   });
@@ -334,7 +334,7 @@ describe('M3 workflow: smoke test after a clean review (real git, scripted model
     await h.approve(35);
     const fixes = h.runs.filter((r) => r.prompt.startsWith('You are fixing'));
     expect(fixes).toHaveLength(2);
-    expect(fixes[0]!.prompt).toMatch(/^You are fixing a failed smoke test \(fix cycle 1\)/);
+    expect(fixes[0]!.prompt).toMatch(/^You are fixing a failed acceptance test \(fix cycle 1\)/);
     expect(fixes[1]!.prompt).toMatch(/^You are fixing review round/);
     expect(fixes[1]!.prompt).toContain('Null check missing');
     expect(h.store.get('35')!.state).toBe('OPENING_PR');

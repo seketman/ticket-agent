@@ -49,7 +49,7 @@ export function activeUnisolatedShell(config: Pick<Config, 'agent' | 'timezone' 
 
 /** One sentence for the owner (startup notice, `check`): what the active exception means. */
 export function unisolatedShellNotice(until: string): string {
-  return `Shell runs (implement, fix and the smoke app) execute as the owner's user until ${until} (end of day), without a separate OS user: an owner-accepted exception to design open item 28, which stays required.`;
+  return `Shell runs (implement, fix and the app under acceptance test) execute as the owner's user until ${until} (end of day), without a separate OS user: an owner-accepted exception to design open item 28, which stays required.`;
 }
 
 /**

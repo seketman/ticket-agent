@@ -123,7 +123,7 @@ function workSummarySections(input: WorkSummaryInput): string[] {
     : '<p><em>No test commands are configured.</em></p>';
   return [
     `<p>Branch <code>${e(input.branch)}</code> at <code>${e(input.head.slice(0, 12))}</code>, from ${e(input.base)}, in <code>${e(input.worktree)}</code>.</p>`,
-    `<h4>Smoke test (run ${smoke.n}): passed</h4>`,
+    `<h4>Acceptance test (run ${smoke.n}): passed</h4><p>Acceptance criteria checked in the browser.</p>`,
     smoke.derived ? '<p><strong>No acceptance criteria were found</strong> on the ticket or its parent: the criteria below were derived from the description and the approach.</p>' : '',
     `<table border="1" cellpadding="4"><tr><th>Id</th><th>Criterion</th><th>Status</th><th>Evidence</th></tr>${rows}</table>`,
     unverified.length ? `<h4>Check by hand</h4><p>Not verified in the browser:</p><ul>${unverified.map((c) => `<li>${e(c.id)}: ${e(c.text)} — ${e(c.evidence)}</li>`).join('')}</ul>` : '',
@@ -131,7 +131,7 @@ function workSummarySections(input: WorkSummaryInput): string[] {
     `<h4>Screenshots</h4>${shots}${input.screenshotsSkipped ? `<p>${input.screenshotsSkipped} listed screenshot(s) were not kept (see screenshots.json).</p>` : ''}`,
     `<p>Artifacts: <code>${e(smoke.artifactsDir)}</code></p>`,
     `<h4>Commits</h4>${input.commits.length ? `<ul>${input.commits.map((c) => `<li><code>${e(c)}</code></li>`).join('')}</ul>` : '<p><em>None.</em></p>'}`,
-    `<h4>Review</h4><p>Clean after ${input.reviewRounds} review round(s) with findings and ${input.fixCycles} smoke fix cycle(s). Remaining findings below the threshold: ${review.findings.length}.</p>`,
+    `<h4>Review</h4><p>Clean after ${input.reviewRounds} review round(s) with findings and ${input.fixCycles} acceptance test fix cycle(s). Remaining findings below the threshold: ${review.findings.length}.</p>`,
     `<h4>Tests</h4>${tests}`,
   ];
 }

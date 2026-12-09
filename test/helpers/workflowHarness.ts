@@ -338,7 +338,7 @@ export async function harness(opts: Options = {}) {
       count.review++;
       return ok({ findings: reviews.shift() ?? [] });
     }
-    if (req.prompt.startsWith('You are smoke testing')) {
+    if (req.prompt.startsWith('You are acceptance testing')) {
       count.smoke++;
       const next = smokes.shift() ?? passed();
       return typeof next === 'function' ? next(req) : ok(next);

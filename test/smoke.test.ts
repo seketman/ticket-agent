@@ -1,4 +1,4 @@
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -303,6 +303,32 @@ describe('screenshot copying (paths are untrusted)', () => {
     writeFileSync(path.join(session, 'a.png'), PNG);
     const out = copyScreenshots([shot(path.join(session, 'a.png'))], [path.join(root, 'temp', 'claude-chrome-screenshots-*') + path.sep], dest, 0);
     expect(out.copied.map((c) => c.file)).toEqual(['shot-01.png']);
+  });
+
+  it('Windows 8.3 short names: a short-form path inside a long-form allowed dir is copied, one outside is still refused', () => {
+    // Simulated with an injected realpath that expands SHORT~1 to the long name, as the native
+    // realpath does on Windows. The short-form tree exists too, since lstat runs on the given path.
+    const { root, dest } = setup();
+    const long = path.join(root, 'Long User Name');
+    const short = path.join(root, 'LONGUS~1');
+    const expand = (p: string) => {
+      const r = realpathSync(p);
+      const s = realpathSync(short);
+      return r === s || r.startsWith(s + path.sep) ? realpathSync(long) + r.slice(s.length) : r;
+    };
+    for (const base of [long, short]) {
+      for (const d of ['temp/claude-chrome-screenshots-ab12', 'shots', 'outside']) mkdirSync(path.join(base, d), { recursive: true });
+      for (const f of ['temp/claude-chrome-screenshots-ab12/a.png', 'shots/b.png', 'outside/c.png']) writeFileSync(path.join(base, f), PNG);
+    }
+    const allowed = [path.join(long, 'temp', 'claude-chrome-screenshots-*'), path.join(long, 'shots')];
+    const listed = [path.join(short, 'temp', 'claude-chrome-screenshots-ab12', 'a.png'), path.join(short, 'shots', 'b.png'), path.join(short, 'outside', 'c.png')].map(shot);
+    const out = copyScreenshots(listed, allowed, dest, 0, { realpath: expand });
+    expect(out.copied.map((c) => c.from)).toEqual([listed[0]!.path, listed[1]!.path]);
+    expect(out.skipped).toEqual([{ from: listed[2]!.path, reason: 'outside-allowed-dirs' }]);
+    // Without the expansion (the JS realpath on Windows) the short forms do not match the long dirs.
+    const plain = copyScreenshots(listed, allowed, path.join(root, 'dest2'), 0, { realpath: realpathSync });
+    expect(plain.copied).toEqual([]);
+    expect(plain.skipped.map((s) => s.reason)).toEqual(['outside-allowed-dirs', 'outside-allowed-dirs', 'outside-allowed-dirs']);
   });
 
   it('dirPatternProblem: "/" and "\\" both split; "?" is refused only next to "*"; device paths are refused; a literal prefix is required', () => {
