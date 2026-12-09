@@ -525,14 +525,16 @@ export class TicketWorkflow {
     const detail = await this.ownedDetail(ticket);
     if (!detail) return;
     const fresh = store.get(ticket.id)!;
+    // The questions the answered gate asked, numbered as its email showed them: kept on the gate, so a replay sees them too.
+    const asked = store.gateQuestions(nonce);
     const analysis =
       this.storedAnalysis(ticket.id) ??
       (await this.analyze(
         ticket.id,
         (base) =>
           fresh.sessionId
-            ? reanalyzePrompt(answers, config.language.work)
-            : analyzeWithAnswersPrompt(detail, this.analyzeContext(ticket.id, base), answers),
+            ? reanalyzePrompt(answers, config.language.work, asked)
+            : analyzeWithAnswersPrompt(detail, this.analyzeContext(ticket.id, base), answers, asked),
         fresh.sessionId ?? undefined,
       ));
     // The text is kept: the implement phase hands the owner's answers to the model.
@@ -1646,7 +1648,7 @@ export class TicketWorkflow {
     const nonce = this.nonce();
     transaction(this.deps.db, () => {
       if (answered) mustHold(store.consumeGate(answered.nonce, answered.reply), 'Answers');
-      store.openGate(ticketId, 'estimate', nonce);
+      store.openGate(ticketId, 'estimate', nonce, analysis.questions);
     });
     await this.sendGate1(ticketId, detail, analysis, nonce);
   }

@@ -485,11 +485,22 @@ export class TicketStore {
   /**
    * Opens a gate. Any gate of the same ticket still open is consumed first: only the newest is answerable.
    * A `block` gate is the exception: it leaves the others open, so RETRY can replay a reply to them.
+   * `questions`: the open questions an estimate gate asks, in the order the email numbers them.
    */
-  openGate(ticketId: string, gate: Gate, nonce: string): void {
+  openGate(ticketId: string, gate: Gate, nonce: string, questions?: string[]): void {
     const ts = this.now().toISOString();
     if (gate !== 'block') this.db.prepare('UPDATE approvals SET consumed_at = ? WHERE ticket_id = ? AND consumed_at IS NULL').run(ts, ticketId);
-    this.db.prepare('INSERT INTO approvals (ticket_id, gate, nonce, sent_at) VALUES (?, ?, ?, ?)').run(ticketId, gate, nonce, ts);
+    this.db
+      .prepare('INSERT INTO approvals (ticket_id, gate, nonce, sent_at, questions) VALUES (?, ?, ?, ?, ?)')
+      .run(ticketId, gate, nonce, ts, questions ? JSON.stringify(questions) : null);
+  }
+
+  /** The open questions a gate asked, numbered from 1 in that order; empty when none were recorded (gates opened before they were kept). */
+  gateQuestions(nonce: string): string[] {
+    const row = this.db.prepare('SELECT questions FROM approvals WHERE nonce = ?').get(nonce) as { questions: string | null } | undefined;
+    if (!row?.questions) return [];
+    const parsed: unknown = JSON.parse(row.questions);
+    return Array.isArray(parsed) ? parsed.filter((q): q is string => typeof q === 'string') : [];
   }
 
   /**

@@ -390,7 +390,7 @@ describe('reset command', () => {
     const s = setup();
     const raw = new DatabaseSync(s.paths.stateDb);
     raw.prepare("INSERT INTO runs (ticket_id, phase, started_at) VALUES ('90', 'analyze', '2026-01-05T10:00:00.000Z')").run();
-    raw.exec('ALTER TABLE runs DROP COLUMN reset_at; PRAGMA user_version = 7;');
+    raw.exec('ALTER TABLE approvals DROP COLUMN questions; ALTER TABLE runs DROP COLUMN reset_at; PRAGMA user_version = 7;');
     raw.close();
     const version = () => {
       const d = new DatabaseSync(s.paths.stateDb, { readOnly: true });

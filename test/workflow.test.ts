@@ -320,6 +320,24 @@ describe('M1 workflow (sandbox, local mailbox)', () => {
     expect(h.writer.list()).toEqual([]);
   });
 
+  it('Gate 1 numbers the open questions, and the re-analysis sees them numbered next to the answers', async () => {
+    const h = harness();
+    h.results.push(() => ok(analysis({ questions: ['Which column?', 'Keep the old filter?'] }), 's-1'));
+    h.inbox.recordNewAssignment(workItem(7));
+    await h.worker.tick();
+    expect(h.sent[0]!.body).toContain('<p>Answer by number (1., 2., …) in a free-text reply.</p><ol><li>Which column?</li><li>Keep the old filter?</li></ol>');
+
+    h.results.push(() => ok(analysis({ questions: [] }), 's-1'));
+    h.reply(7, '1. The price column.\n2. Yes.');
+    await h.worker.tick();
+    const prompt = h.runs[1]!.prompt;
+    expect(prompt).toContain('1. Which column?\n2. Keep the old filter?');
+    expect(prompt.indexOf('2. Keep the old filter?')).toBeLessThan(prompt.indexOf('1. The price column.'));
+    // No question left: nothing to number, and no "answer by number" line.
+    expect(h.sent[1]!.body).toContain('<h4>Open questions</h4><p><em>None.</em></p>');
+    expect(h.sent[1]!.body).not.toContain('Answer by number');
+  });
+
   it('REJECT releases the range and writes nothing', async () => {
     const h = harness();
     h.inbox.recordNewAssignment(workItem(8));

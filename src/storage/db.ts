@@ -170,6 +170,11 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE runs ADD COLUMN reset_at TEXT;
   `,
+  // Gate 1 numbers its open questions; the gate keeps them so a free-text answer ("1. ...") is re-analyzed against
+  // the questions it answers, even on a replay after the analysis was cleared.
+  `
+  ALTER TABLE approvals ADD COLUMN questions TEXT;   -- JSON string[]: the open questions an estimate gate asked, in order
+  `,
 ];
 
 export function openDatabase(file: string): DatabaseSync {

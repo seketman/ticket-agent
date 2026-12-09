@@ -23,6 +23,12 @@ export function gate1Subject(prefix: string, id: number, title: string, nonce: s
 const list = (items: string[]) =>
   items.length ? `<ul>${items.map((i) => `<li>${escapeHtml(i)}</li>`).join('')}</ul>` : '<p><em>None.</em></p>';
 
+/** Open questions, numbered so the owner can answer "1. ..., 2. ...". */
+const numbered = (items: string[]) =>
+  items.length
+    ? `<p>Answer by number (1., 2., …) in a free-text reply.</p><ol>${items.map((i) => `<li>${escapeHtml(i)}</li>`).join('')}</ol>`
+    : '<p><em>None.</em></p>';
+
 /**
  * Gate 1: estimate in hours and open questions. No date range: approving sets
  * the Start Date to the approval time, and the Finish Date is written when the
@@ -39,7 +45,7 @@ export function gate1Email(input: Gate1Input): OutgoingMail {
     `<h4>Estimate</h4><p><strong>${a.estimateHours} h</strong></p>`,
     '<p>Approving sets the ticket Active, with this estimate and the approval time as its Start Date. The Finish Date is written when the work is done.</p>',
     `<h4>Approach</h4><p>${escapeHtml(a.approach).replace(/\n/g, '<br>')}</p>`,
-    `<h4>Open questions</h4>${list(a.questions)}`,
+    `<h4>Open questions</h4>${numbered(a.questions)}`,
     `<h4>Risks</h4>${list(a.risks)}`,
     `<h4>Sources read</h4>${list(a.sources)}`,
     '<hr>',
