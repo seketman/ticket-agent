@@ -27,6 +27,7 @@ import {
   type CopiedScreenshots,
   CRASH_OUTPUT_CHARS,
   describeStop,
+  smokeAccepted,
   type SmokeRecord,
   type SmokeResult,
   smokePrompt,
@@ -65,7 +66,7 @@ import {
   WorkItemSummary,
   WorkItemWriter,
 } from './ports.js';
-import { type Keyword, keywordsFor, parseReply, RETRY_BASE_WORD, validateReply } from './replies.js';
+import { type Keyword, keywordsFor, parseReply, RETRY_BASE_WORD, RETRY_UNVERIFIED_WORD, validateReply } from './replies.js';
 
 /** Where an analysis runs: the agent's clone brought to the base branch. */
 export interface PreparedRepo {
@@ -193,6 +194,8 @@ export const BASE_MERGE_COMMITTER = 'Ticket Agent';
 
 /** M3: the step of a block raised when smoke tests keep failing; RETRY gives the ticket a fresh budget of fix cycles. */
 export const SMOKE_LIMIT_STEP = 'smoke-limit';
+/** The step of a block raised when the acceptance test verified no criterion; `RETRY unverified` accepts the stored result (v0.16). */
+export const SMOKE_UNVERIFIED_STEP = 'smoke-unverified';
 
 /** Smoke stops that need the owner: their block steps and messages (blocked at once: a retry cannot help). */
 const SMOKE_STOP_STEPS = {
@@ -432,7 +435,9 @@ export class TicketWorkflow {
         await this.tellOwner(ticket, `Reply not understood: ${parsed.kind === 'invalid' ? parsed.reason : parsed.kind}. The ticket is still blocked; reply RETRY.`);
         return;
       }
-      return parsed.base ? this.retryWithBase(ticket, payload.nonce) : this.retryBlocked(ticket, payload.nonce);
+      if (parsed.base) return this.retryWithBase(ticket, payload.nonce);
+      if (parsed.unverified) return this.retryUnverified(ticket, payload.nonce);
+      return this.retryBlocked(ticket, payload.nonce);
     }
     if (gate.gate === 'merge') return this.mergeFlow.onMergeGateReply(ticket, payload, keywords);
     if (gate.gate !== 'estimate') {
@@ -913,7 +918,8 @@ export class TicketWorkflow {
       const earlier = head === at.baseCommit ? [] : await this.gitStep(() => work.worktrees.log(at.dir, at.baseCommit), 'implement');
       const prompt = implementPrompt(this.workContext(ticket, detail, at.branch, at.baseCommit, earlier));
       const { head: implementedHead, removed, deployNote } = await this.shellRun(ticket, 'implement', work, at, prompt, at.baseCommit);
-      state = { ...store.get(ticket.id)!.work, implementedHead, removedUntracked: removed, deployNote };
+      // A new HEAD: an unverified acceptance test result of the old one can no longer be accepted.
+      state = { ...store.get(ticket.id)!.work, implementedHead, removedUntracked: removed, deployNote, smokeUnverified: undefined };
       store.saveWork(ticket.id, state);
     } else {
       logger.info('implement.reused', { ticketId: ticket.id });
@@ -1063,7 +1069,7 @@ export class TicketWorkflow {
       });
       const { head: fixedHead, removed, deployNote } = await this.shellRun(ticket, 'fix', work, at, prompt, mayStay ? null : fixFrom);
       if (fixedHead === fixFrom) logger.info('fix.no-change', { ticketId: ticket.id, round: ticket.reviewRounds });
-      state = { ...store.get(ticket.id)!.work, fixedHead, removedUntracked: removed, deployNote };
+      state = { ...store.get(ticket.id)!.work, fixedHead, removedUntracked: removed, deployNote, smokeUnverified: undefined };
       store.saveWork(ticket.id, state);
     } else {
       logger.info('fix.reused', { ticketId: ticket.id });
@@ -1124,7 +1130,8 @@ export class TicketWorkflow {
    * --chrome` run checks the acceptance criteria, the app is stopped, and the
    * orchestrator decides: passed → OPENING_PR (no notice; see smokePassed);
    * failed → FIXING (bounded by maxFixCycles, then BLOCKED smoke-limit). A verdict is
-   * stored with its HEAD and reused by a replay.
+   * stored with its HEAD and reused by a replay; so is an unverified result the
+   * owner accepted with `RETRY unverified`, which goes on as a passed one.
    */
   private async smoke(ticket: TicketRow, detail: WorkItemDetail, work: WorkDeps, payload: PhasePayload): Promise<void> {
     const { store, config, logger } = this.deps;
@@ -1147,9 +1154,9 @@ export class TicketWorkflow {
       return;
     }
     let record = state.smoke?.head === head ? state.smoke : undefined;
-    if (record) logger.info('smoke.reused', { ticketId: ticket.id, head, n: record.n, verdict: record.verdict });
+    if (record) logger.info('smoke.reused', { ticketId: ticket.id, head, n: record.n, verdict: record.verdict, ...(record.acceptedByOwner ? { acceptedByOwner: true } : {}) });
     else record = await this.runSmoke(ticket, detail, work, deps, at, head, review);
-    if (record.verdict === 'passed') return this.smokePassed(ticket, record);
+    if (smokeAccepted(record)) return this.smokePassed(ticket, record);
     const fresh = store.get(ticket.id)!;
     if (fresh.state !== 'SMOKE_TESTING') return;
     const failed = record.criteria.filter((c) => c.status === 'fail').map((c) => c.id);
@@ -1174,9 +1181,10 @@ export class TicketWorkflow {
   /**
    * One smoke run: the code-run gate, the trusted-state check, app start, the
    * model run, app stop (always), isolation check, then the verdict. Stops,
-   * an unverified run and app failures throw PhaseError (not stored, so a
-   * RETRY runs again); passed and failed verdicts are stored with the HEAD
-   * and returned.
+   * an unverified run and app failures throw PhaseError (a RETRY runs again;
+   * an unverified result is kept in `work.smokeUnverified` for `RETRY
+   * unverified`); passed and failed verdicts are stored with the HEAD and
+   * returned.
    */
   private async runSmoke(
     ticket: TicketRow,
@@ -1191,7 +1199,8 @@ export class TicketWorkflow {
     // The setup and start commands run model-written code: gated like a shell run.
     await this.codeRunGate(ticket, work, 'app start');
     const n = (store.get(ticket.id)!.work.smokeRuns ?? 0) + 1;
-    store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, smokeRuns: n });
+    // A new run: an older unverified result is no longer the one the owner would accept.
+    store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, smokeRuns: n, smokeUnverified: undefined });
     const dir = path.join(deps.artifactsRoot, safeId(ticket.id), `smoke-${n}`);
     // Wall clock (file mtimes are), floored to the second for file systems that store whole seconds.
     const startedAtMs = Math.floor(Date.now() / 1000) * 1000;
@@ -1339,7 +1348,9 @@ export class TicketWorkflow {
   /**
    * The verdict of a finished run: its model text bounded (boundResult),
    * screenshots copied (only this run's), artifacts written; stopped and
-   * unverified runs block at once; passed and failed become the stored record.
+   * unverified runs block at once (an unverified one stored first in
+   * `work.smokeUnverified`, for `RETRY unverified`); passed and failed become
+   * the stored record.
    */
   private recordFromRun(ticket: TicketRow, detail: WorkItemDetail, outcome: SmokeRunOutcome, head: string, n: number, dir: string, startedAtMs: number): SmokeRecord {
     const { store, config, logger } = this.deps;
@@ -1368,14 +1379,6 @@ export class TicketWorkflow {
       const stop = SMOKE_STOP_STEPS[data.stopped!];
       throw new PhaseError(stop.message(config.app.smoke.baseUrl), stop.step, { blockNow: true });
     }
-    if (verdict === 'unverified') {
-      const why = data.criteria.map((c) => `${c.id}: ${c.evidence}`).join(' | ');
-      throw new PhaseError(
-        excerpt(`The acceptance test could not verify any criterion (${why || 'no criteria returned'}). Prepare what is missing (e.g. data in the development database), then reply RETRY.`, APP_OUTPUT_EXCERPT_CHARS),
-        'smoke-unverified',
-        { blockNow: true },
-      );
-    }
     const ac = acceptanceCriteria(detail);
     const record: SmokeRecord = {
       head,
@@ -1388,7 +1391,20 @@ export class TicketWorkflow {
       derived: !ac.ticket && !ac.parent,
       artifactsDir: dir,
     };
-    store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, smoke: record });
+    if (verdict === 'unverified') {
+      // Kept (never as the ticket's record) so the owner can accept it with RETRY unverified, without a new run.
+      store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, smokeUnverified: record });
+      const why = data.criteria.map((c) => `${c.id}: ${c.evidence}`).join(' | ');
+      throw new PhaseError(
+        excerpt(
+          `The acceptance test could not verify any criterion (${why || 'no criteria returned'}). Prepare what is missing (e.g. data in the development database), then reply RETRY; or, when a browser cannot verify these criteria, check them by hand and reply RETRY ${RETRY_UNVERIFIED_WORD}.`,
+          APP_OUTPUT_EXCERPT_CHARS,
+        ),
+        SMOKE_UNVERIFIED_STEP,
+        { blockNow: true },
+      );
+    }
+    store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, smoke: record, smokeUnverified: undefined });
     return record;
   }
 
@@ -1525,6 +1541,7 @@ export class TicketWorkflow {
       nonce,
       keywords: this.ownerKeywords(),
       ...(this.retryBaseRefusal(ticket) === null ? { retryBase: { baseBranch: config.codeHost.git.baseBranch } } : {}),
+      ...(this.retryUnverifiedRefusal(ticket) === null ? { retryUnverified: true } : {}),
     });
     try {
       const sent = await mailbox.sendToOwner(mail);
@@ -1726,6 +1743,7 @@ export class TicketWorkflow {
         // Records of the old HEAD: never reused for the merged one.
         review: undefined,
         smoke: undefined,
+        smokeUnverified: undefined,
         fixFrom: undefined,
         fixedHead: undefined,
         fixSource: undefined,
@@ -1742,6 +1760,55 @@ export class TicketWorkflow {
       this.enqueuePhase(ticket.id, 'review');
     });
     logger.info('base.updated', { ticketId: ticket.id, branch, oldBase, newBase, mergeCommit, mergeMs, state: 'REVIEWING', blockedStep: ticket.failedStep });
+  }
+
+  /**
+   * Why `RETRY unverified` cannot be applied to this blocked ticket, or null
+   * when it can: it needs a `smoke-unverified` block of the acceptance test,
+   * a stored unverified result, and that result's HEAD must be the ticket
+   * branch's HEAD in the trusted clone state (what the next phases push).
+   */
+  private retryUnverifiedRefusal(ticket: TicketRow): string | null {
+    if (ticket.failedStep !== SMOKE_UNVERIFIED_STEP) return `the ticket is blocked at ${ticket.failedStep ?? 'an unknown step'}, not at ${SMOKE_UNVERIFIED_STEP}`;
+    if (ticket.previousState !== 'SMOKE_TESTING') return 'the ticket was not blocked in the acceptance test';
+    const stored = ticket.work.smokeUnverified;
+    if (!stored || stored.verdict !== 'unverified') return 'no unverified acceptance test result is stored for this ticket';
+    const branchHead = ticket.branch ? this.deps.store.trustedClone()?.refs[`refs/heads/${ticket.branch}`] : undefined;
+    if (!branchHead) return 'the ticket branch has no trusted HEAD';
+    if (stored.head !== branchHead) return `the stored result tested ${stored.head.slice(0, 12)}, but the ticket branch is now at ${branchHead.slice(0, 12)}`;
+    return null;
+  }
+
+  /**
+   * `RETRY unverified` (owner decision v0.16): the acceptance test verified
+   * no criterion (a backend-only ticket a browser cannot check) and the owner
+   * checks the criteria by hand. The stored unverified result becomes the
+   * ticket's smoke record (`acceptedByOwner`), the block gate is consumed and
+   * the acceptance test phase is enqueued again: it reuses the record on the
+   * same HEAD (`smoke.reused`) and goes on as after a passed run (OPENING_PR,
+   * the PR, Gate 2). The merge still needs APPROVE at Gate 2.
+   */
+  private async retryUnverified(ticket: TicketRow, nonce: string): Promise<void> {
+    const { store, inbox, logger } = this.deps;
+    const what = `RETRY ${RETRY_UNVERIFIED_WORD}`;
+    if (ticket.state !== 'BLOCKED') {
+      await this.tellOwner(ticket, `The ticket is ${ticket.state}, not blocked, so ${what} was not applied.`);
+      return;
+    }
+    const refusal = this.retryUnverifiedRefusal(ticket);
+    if (refusal) {
+      await this.tellOwner(ticket, `${what} was not applied: ${refusal}. The ticket is still blocked; reply RETRY to run the failed step again.`);
+      return;
+    }
+    const record: SmokeRecord = { ...ticket.work.smokeUnverified!, verdict: 'unverified', acceptedByOwner: true };
+    const event = { kind: PHASE, payload: { ticketId: ticket.id, phase: 'smoke' } satisfies PhasePayload };
+    transaction(this.deps.db, () => {
+      mustHold(store.consumeGate(nonce, { kind: 'retry', unverified: true, head: record.head, n: record.n }), what);
+      mustHold(store.unblock(ticket.id), what);
+      store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, smoke: record, smokeUnverified: undefined, blockedStepBeforeBaseUpdate: undefined });
+      inbox.recordRetry(`${ticket.id}:${nonce}`, event.kind, event.payload);
+    });
+    logger.info('smoke.unverified-accepted', { ticketId: ticket.id, head: record.head, n: record.n });
   }
 
   /**

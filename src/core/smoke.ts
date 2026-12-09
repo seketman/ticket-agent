@@ -169,12 +169,19 @@ export function smokeVerdict(result: SmokeResult, exitedProcesses: number): Smok
   return 'passed';
 }
 
-/** A stored smoke result, reused by a replay on the same HEAD. */
+/**
+ * A stored smoke result, reused by a replay on the same HEAD. `unverified`
+ * (v0.16): a run that verified no criterion, kept in `work.smokeUnverified`
+ * while the ticket is blocked; it becomes the ticket's record only when the
+ * owner accepts it with `RETRY unverified` (`acceptedByOwner`).
+ */
 export interface SmokeRecord {
   head: string;
   /** Number of the smoke run that produced it (its artifacts folder `smoke-<n>`). */
   n: number;
-  verdict: 'passed' | 'failed';
+  verdict: 'passed' | 'failed' | 'unverified';
+  /** v0.16: an unverified result the owner accepted with `RETRY unverified`; it goes on as a passed one. */
+  acceptedByOwner?: true;
   criteria: SmokeResult['criteria'];
   issues: SmokeResult['issues'];
   /** Copied screenshot file names, with criterion and caption. */
@@ -184,6 +191,11 @@ export interface SmokeRecord {
   /** True when no acceptance criteria were found and the run derived them. */
   derived: boolean;
   artifactsDir: string;
+}
+
+/** True when a record lets the ticket go on to the PR and Gate 2: passed, or unverified and accepted by the owner. */
+export function smokeAccepted(record: Pick<SmokeRecord, 'verdict' | 'acceptedByOwner'> | undefined): boolean {
+  return record?.verdict === 'passed' || (record?.verdict === 'unverified' && record.acceptedByOwner === true);
 }
 
 export interface SmokeContext {

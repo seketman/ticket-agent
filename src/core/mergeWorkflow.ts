@@ -36,6 +36,7 @@ import { type Keyword, parseReply } from './replies.js';
 import { GATE_REPLY } from '../storage/inbox.js';
 import { FINISH_DATE_STEP, mustHold, PhaseError, same } from './workflowShared.js';
 import { postEvidenceComment } from './evidenceComment.js';
+import { smokeAccepted } from './smoke.js';
 import type { GateReplyPayload, WorkDeps, WorkflowDeps } from './workflow.js';
 
 /**
@@ -194,9 +195,12 @@ export class MergeWorkflow {
     private readonly nonce: () => string,
   ) {}
 
-  /** True when `head` is the commit whose review was clean and whose smoke test passed: the only commit pushed or merged. */
+  /**
+   * True when `head` is the commit whose review was clean and whose smoke test passed (or verified nothing and the
+   * owner accepted it with RETRY unverified): the only commit pushed or merged.
+   */
   private testedHead(state: WorkState, head: string): boolean {
-    return state.review?.clean === true && state.review.head === head && state.smoke?.verdict === 'passed' && state.smoke.head === head;
+    return state.review?.clean === true && state.review.head === head && smokeAccepted(state.smoke) && state.smoke!.head === head;
   }
 
   /**
@@ -714,8 +718,8 @@ export class MergeWorkflow {
   ): Promise<void> {
     const { config, writer, logger } = this.deps;
     const record = state.smoke;
-    if (!record || record.verdict !== 'passed') {
-      logger.warn('evidence.skipped', { ticketId: ticket.id, reason: 'no passed acceptance test record' });
+    if (!record || !smokeAccepted(record)) {
+      logger.warn('evidence.skipped', { ticketId: ticket.id, reason: 'no passed or accepted acceptance test record' });
       save({ evidence: { uploads: [], outcome: 'skipped' } });
       return;
     }

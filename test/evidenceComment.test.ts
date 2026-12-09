@@ -277,6 +277,24 @@ describe('evidence comment language (language.work)', () => {
     expect(evidenceHtml({ ...args, language: 'constructor' })).toBe(english);
   });
 
+  it('an unverified result the owner accepted (RETRY unverified) says so, in English and in Spanish; status labels as usual', () => {
+    const accepted = record({
+      verdict: 'unverified',
+      acceptedByOwner: true,
+      criteria: [{ id: 'T1', text: 'Stores the record', status: 'not-verified', evidence: 'backend only' }],
+      issues: [],
+    });
+    const args = { record: accepted, head: 'f'.repeat(40), pr, shots: [] };
+    const en = evidenceHtml(args);
+    expect(en).toContain('Verdict: <strong>not verified (accepted by the owner)</strong> (run 2)');
+    expect(en).toContain('<strong>not-verified</strong>');
+    expect(en).toContain('<h4>Not verified (check by hand)</h4><ul><li>T1: Stores the record — backend only</li></ul>');
+    const es = evidenceHtml({ ...args, language: 'es' });
+    expect(es).toContain('Resultado: <strong>no verificada (aceptada por el responsable)</strong> (ejecución 2)');
+    expect(es).toContain('<strong>No verificado</strong>');
+    expect(es).toContain('<h4>No verificados (revisar a mano)</h4>');
+  });
+
   it('postEvidenceComment writes the attachment relation comment and the comment in the board language', async () => {
     const dir = artifacts({ 'shot-01.png': PNG, 'shot-02.png': PNG });
     const rec = record({ artifactsDir: dir, screenshots: [{ file: 'shot-01.png', criterionId: 'T1', caption: 'filtrado' }, { file: 'shot-02.png', criterionId: null, caption: 'general' }] });

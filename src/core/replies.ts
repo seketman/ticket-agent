@@ -18,6 +18,21 @@ export const KEYWORDS: Record<string, Record<Keyword, string>> = {
 export const RETRY_BASE_WORD = 'base';
 const RETRY_BASE_REST = new RegExp(`^${RETRY_BASE_WORD}[.,;:!]*$`, 'i');
 
+/**
+ * The word after RETRY that accepts an acceptance test which verified no
+ * criterion (block step `smoke-unverified`): `RETRY unverified`,
+ * `REINTENTAR unverified`, alone on the rest of the first line. The same word
+ * in every language, like RETRY_BASE_WORD. The owner checks the criteria by
+ * hand; the merge still needs APPROVE at Gate 2.
+ */
+export const RETRY_UNVERIFIED_WORD = 'unverified';
+const RETRY_UNVERIFIED_REST = new RegExp(`^${RETRY_UNVERIFIED_WORD}[.,;:!]*$`, 'i');
+/** Both words on the line, in either order: refused, never taken as a plain RETRY. */
+const RETRY_BOTH_REST = new RegExp(
+  `^(?:${RETRY_BASE_WORD}[\\s.,;:!]+${RETRY_UNVERIFIED_WORD}|${RETRY_UNVERIFIED_WORD}[\\s.,;:!]+${RETRY_BASE_WORD})[.,;:!]*$`,
+  'i',
+);
+
 /** Keywords accepted for an owner language: English plus that language's, when known. */
 export function keywordsFor(ownerLanguage: string | undefined): Array<Record<Keyword, string>> {
   const lang = (ownerLanguage ?? 'en').toLowerCase().split(/[-_]/)[0]!;
@@ -30,7 +45,7 @@ export type ParsedReply =
   | { kind: 'reject'; reason: string }
   | { kind: 'answers'; text: string }
   | { kind: 'changes'; text: string }
-  | { kind: 'retry'; base?: true }
+  | { kind: 'retry'; base?: true; unverified?: true }
   | { kind: 'invalid'; reason: string };
 
 /** Which replies each gate accepts. */
@@ -108,8 +123,13 @@ export function parseReply(uniqueBody: string, gate: Gate, keywords: Array<Recor
     case 'changes':
       return continuation ? { kind: 'changes', text: continuation } : { kind: 'invalid', reason: 'CHANGES needs a description' };
     case 'retry':
-      // RETRY base only when the rest of the first line is exactly the word (trailing punctuation allowed); any other text is a plain RETRY, as before.
-      return RETRY_BASE_REST.test(match.rest) ? { kind: 'retry', base: true } : { kind: 'retry' };
+      // RETRY base / RETRY unverified only when the rest of the first line is exactly the word (trailing punctuation
+      // allowed); any other text is a plain RETRY, as before. The two words are mutually exclusive: both is refused.
+      if (RETRY_BOTH_REST.test(match.rest)) {
+        return { kind: 'invalid', reason: `${RETRY_BASE_WORD} and ${RETRY_UNVERIFIED_WORD} cannot be combined; reply with one of them` };
+      }
+      if (RETRY_BASE_REST.test(match.rest)) return { kind: 'retry', base: true };
+      return RETRY_UNVERIFIED_REST.test(match.rest) ? { kind: 'retry', unverified: true } : { kind: 'retry' };
   }
 }
 

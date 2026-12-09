@@ -61,6 +61,32 @@ describe('RETRY base', () => {
   });
 });
 
+describe('RETRY unverified', () => {
+  it('is RETRY with the unverified word, in English and in the owner language; anything else on the line stays a plain RETRY', () => {
+    expect(parseReply('RETRY unverified', 'block', en)).toEqual({ kind: 'retry', unverified: true });
+    expect(parseReply('retry: Unverified.\nchecked the API by hand', 'block', en)).toEqual({ kind: 'retry', unverified: true });
+    expect(parseReply('REINTENTAR unverified', 'block', es)).toEqual({ kind: 'retry', unverified: true });
+    expect(parseReply('RETRY unverified', 'block', es)).toEqual({ kind: 'retry', unverified: true });
+    expect(parseReply('RETRY UNVERIFIED!', 'block', en)).toEqual({ kind: 'retry', unverified: true });
+    // The same word in every language: the Spanish translation is not a keyword.
+    expect(parseReply('REINTENTAR no-verificada', 'block', es)).toEqual({ kind: 'retry' });
+    expect(parseReply('RETRY unverified please', 'block', en)).toEqual({ kind: 'retry' });
+    expect(parseReply('RETRY unverifiedx', 'block', en)).toEqual({ kind: 'retry' });
+    expect(parseReply('REINTENTAR unverified', 'block', en)).toMatchObject({ kind: 'invalid' });
+    expect(parseReply('RETRY unverified', 'merge', en)).toMatchObject({ kind: 'invalid' });
+  });
+
+  it('is mutually exclusive with base: both words on the line are refused, never taken as a plain RETRY', () => {
+    for (const text of ['RETRY base unverified', 'RETRY unverified base', 'RETRY base, unverified.', 'REINTENTAR unverified base']) {
+      const parsed = parseReply(text, 'block', es);
+      expect(parsed).toMatchObject({ kind: 'invalid' });
+      expect(parsed.kind === 'invalid' && parsed.reason).toContain('cannot be combined');
+    }
+    expect(parseReply('RETRY base', 'block', en)).not.toHaveProperty('unverified');
+    expect(parseReply('RETRY unverified', 'block', en)).not.toHaveProperty('base');
+  });
+});
+
 describe('validateReply (rules 1-5)', () => {
   const gate = { nonce: 'abc123', gateMessageId: '<gate@x>', conversationId: 'conv-1', consumedAt: null };
   const reply = (over: Partial<IncomingReply> = {}): IncomingReply => ({

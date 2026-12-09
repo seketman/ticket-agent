@@ -3,7 +3,7 @@ import type { Analysis } from './analyze.js';
 import type { ReviewRecord } from '../storage/ticketStore.js';
 import type { OutgoingMail } from './ports.js';
 import type { SmokeRecord } from './smoke.js';
-import { gateToken, type Keyword, RETRY_BASE_WORD } from './replies.js';
+import { gateToken, type Keyword, RETRY_BASE_WORD, RETRY_UNVERIFIED_WORD } from './replies.js';
 import { HOUR_MS } from './time.js';
 
 export interface Gate1Input {
@@ -67,6 +67,8 @@ export interface BlockEmailInput {
   keywords: Array<Record<Keyword, string>>;
   /** Set when `RETRY base` is accepted for this ticket (it has a branch and is not merging): the base branch it would merge. */
   retryBase?: { baseBranch: string };
+  /** Set when `RETRY unverified` is accepted for this ticket (a smoke-unverified block with its result stored for the branch HEAD). */
+  retryUnverified?: boolean;
 }
 
 export function blockSubject(prefix: string, id: string, title: string, nonce: string): string {
@@ -84,6 +86,11 @@ export function blockEmail(input: BlockEmailInput): OutgoingMail {
     ...(input.retryBase
       ? [
           `<p>Or reply ${input.keywords.map((k) => `«${k.retry} ${RETRY_BASE_WORD}»`).join(' / ')} to merge the latest ${escapeHtml(input.retryBase.baseBranch)} into the branch first (no rebase, no force-push), then review and acceptance-test it again; use it when the failure comes from the base branch, not from this ticket.</p>`,
+        ]
+      : []),
+    ...(input.retryUnverified
+      ? [
+          `<p>Or reply ${input.keywords.map((k) => `«${k.retry} ${RETRY_UNVERIFIED_WORD}»`).join(' / ')} to accept this acceptance test as it is, when a browser cannot verify these criteria (e.g. a backend-only change): you check every criterion by hand, and the ticket goes on to the pull request and Gate 2, where the merge still needs your APPROVE.</p>`,
         ]
       : []),
   ].join('\n');
@@ -117,7 +124,9 @@ function workSummarySections(input: WorkSummaryInput): string[] {
   const rows = smoke.criteria
     .map((c) => `<tr><td>${e(c.id)}</td><td>${e(c.text)}</td><td><strong>${e(c.status)}</strong></td><td>${e(c.evidence)}</td></tr>`)
     .join('');
-  const unverified = smoke.criteria.filter((c) => c.status === 'not-verified');
+  // Accepted with RETRY unverified: nothing was verified, so every criterion is checked by hand.
+  const accepted = smoke.verdict === 'unverified' && smoke.acceptedByOwner === true;
+  const unverified = accepted ? smoke.criteria : smoke.criteria.filter((c) => c.status === 'not-verified');
   const issues = smoke.issues.filter((i) => !i.blocking);
   const shotsDir = smoke.artifactsDir.replace(/\\/g, '/');
   const shots = smoke.screenshots.length
@@ -130,9 +139,12 @@ function workSummarySections(input: WorkSummaryInput): string[] {
     : '<p><em>No test commands are configured.</em></p>';
   return [
     `<p>Branch <code>${e(input.branch)}</code> at <code>${e(input.head.slice(0, 12))}</code>, from ${e(input.base)}, in <code>${e(input.worktree)}</code>.</p>`,
-    `<h4>Acceptance test (run ${smoke.n}): passed</h4><p>Acceptance criteria checked in the browser.</p>`,
+    accepted
+      ? `<h4>Acceptance test (run ${smoke.n}): not verified, accepted by the owner</h4><p><strong>The acceptance test verified no criterion</strong> in the browser; you accepted it with «RETRY ${RETRY_UNVERIFIED_WORD}». Every criterion is listed under Check by hand.</p>`
+      : `<h4>Acceptance test (run ${smoke.n}): passed</h4><p>Acceptance criteria checked in the browser.</p>`,
     smoke.derived ? '<p><strong>No acceptance criteria were found</strong> on the ticket or its parent: the criteria below were derived from the description and the approach.</p>' : '',
     `<table border="1" cellpadding="4"><tr><th>Id</th><th>Criterion</th><th>Status</th><th>Evidence</th></tr>${rows}</table>`,
+    accepted && !unverified.length ? '<h4>Check by hand</h4><p>The acceptance test returned no criteria: check the ticket\'s acceptance criteria by hand.</p>' : '',
     unverified.length ? `<h4>Check by hand</h4><p>Not verified in the browser:</p><ul>${unverified.map((c) => `<li>${e(c.id)}: ${e(c.text)} — ${e(c.evidence)}</li>`).join('')}</ul>` : '',
     issues.length ? `<h4>Other issues (not blocking)</h4><ul>${issues.map((i) => `<li>${e(i.summary)}</li>`).join('')}</ul>` : '',
     `<h4>Screenshots</h4>${shots}${input.screenshotsSkipped ? `<p>${input.screenshotsSkipped} listed screenshot(s) were not kept (see screenshots.json).</p>` : ''}`,

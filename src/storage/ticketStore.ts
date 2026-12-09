@@ -108,8 +108,14 @@ export interface WorkState {
   blockedStepBeforeBaseUpdate?: string;
   /** Set when the ticket's branch no longer exists in the clone (re-created): RETRY starts the implementation again. */
   branchLost?: boolean;
-  /** M3: the latest smoke verdict (passed or failed) with the HEAD it tested. Reused when HEAD has not moved. */
+  /** M3: the latest smoke verdict (passed or failed; v0.16: or unverified, accepted by the owner) with the HEAD it tested. Reused when HEAD has not moved. */
   smoke?: SmokeRecord;
+  /**
+   * v0.16: the last smoke run that verified no criterion (verdict `unverified`), stored when the ticket is
+   * blocked with `smoke-unverified`, so `RETRY unverified` can accept it without a new run. Cleared when a
+   * new smoke run starts or the branch HEAD changes (implement, fix, `RETRY base`).
+   */
+  smokeUnverified?: SmokeRecord;
   /** M3: smoke runs started for this ticket; numbers the artifacts folders `smoke-<n>`. */
   smokeRuns?: number;
   /** What the current fix fixes: review findings (default), a failed smoke test (M3) or the owner's CHANGES at Gate 2 (M4). */

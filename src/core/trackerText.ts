@@ -21,6 +21,7 @@ export interface TrackerText {
   derived: string;
   columns: { id: string; criterion: string; status: string; evidence: string };
   status: Record<CriterionStatus, string>;
+  /** `unverified` reaches a comment only when the owner accepted it (RETRY unverified, v0.16): the text says so. */
   verdicts: Record<SmokeRecord['verdict'], string>;
   notVerified: string;
   otherIssues: string;
@@ -47,7 +48,7 @@ const EN: TrackerText = {
   derived: 'No acceptance criteria were found on the ticket or its parent: the criteria below were derived from the description and the approach.',
   columns: { id: 'Id', criterion: 'Criterion', status: 'Status', evidence: 'Evidence' },
   status: { pass: 'pass', fail: 'fail', 'not-verified': 'not-verified' },
-  verdicts: { passed: 'passed', failed: 'failed' },
+  verdicts: { passed: 'passed', failed: 'failed', unverified: 'not verified (accepted by the owner)' },
   notVerified: 'Not verified (check by hand)',
   otherIssues: 'Other issues (not blocking)',
   screenshots: 'Screenshots',
@@ -77,7 +78,7 @@ const ES: TrackerText = {
   derived: 'El ticket y su historia padre no tienen criterios de aceptación: los criterios se derivaron de la descripción y del enfoque aprobado.',
   columns: { id: 'Id', criterion: 'Criterio', status: 'Estado', evidence: 'Evidencia' },
   status: { pass: 'Cumple', fail: 'No cumple', 'not-verified': 'No verificado' },
-  verdicts: { passed: 'aprobada', failed: 'fallida' },
+  verdicts: { passed: 'aprobada', failed: 'fallida', unverified: 'no verificada (aceptada por el responsable)' },
   notVerified: 'No verificados (revisar a mano)',
   otherIssues: 'Otras observaciones (no bloqueantes)',
   screenshots: 'Capturas de pantalla',
