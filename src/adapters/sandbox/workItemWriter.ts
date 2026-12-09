@@ -1,6 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Logger } from '../../logging/logger.js';
-import type { WorkItemWriter } from '../../core/ports.js';
+import type { UploadedAttachment, WorkItemWriter } from '../../core/ports.js';
+
+/** Operations whose payload is ticket text: stored, not logged. */
+const TEXT_OPERATIONS: ReadonlySet<string> = new Set(['addComment', 'addHtmlComment']);
 
 export interface SandboxWrite {
   id: number;
@@ -42,6 +45,24 @@ export class SandboxWorkItemWriter implements WorkItemWriter {
     this.record(id, 'addComment', { markdown });
   }
 
+  async addHtmlComment(id: number, html: string): Promise<void> {
+    this.record(id, 'addHtmlComment', { html });
+  }
+
+  /**
+   * Records the upload's name and size (not the bytes) and returns a reference
+   * on a reserved domain (`.invalid`), so nothing could ever resolve it.
+   */
+  async uploadAttachment(id: number, fileName: string, bytes: Uint8Array): Promise<UploadedAttachment> {
+    const rowId = this.record(id, 'uploadAttachment', { fileName, size: bytes.length });
+    const attachmentId = `sandbox-${rowId}`;
+    return { id: attachmentId, url: `https://sandbox.invalid/_apis/wit/attachments/${attachmentId}?fileName=${encodeURIComponent(fileName)}` };
+  }
+
+  async addAttachmentRelations(id: number, attachments: ReadonlyArray<{ url: string; comment: string }>): Promise<void> {
+    this.record(id, 'addAttachmentRelations', { attachments: attachments.map((a) => ({ url: a.url, comment: a.comment })) });
+  }
+
   list(ticketId?: string): SandboxWrite[] {
     const rows = (
       ticketId === undefined
@@ -62,11 +83,13 @@ export class SandboxWorkItemWriter implements WorkItemWriter {
     return Number(this.db.prepare('DELETE FROM sandbox_writes WHERE ticket_id = ?').run(ticketId).changes);
   }
 
-  private record(id: number, operation: string, payload: Record<string, unknown>): void {
-    this.db
+  /** Returns the recorded row's id. */
+  private record(id: number, operation: string, payload: Record<string, unknown>): number {
+    const res = this.db
       .prepare('INSERT INTO sandbox_writes (ticket_id, operation, payload, recorded_at) VALUES (?, ?, ?, ?)')
       .run(String(id), operation, JSON.stringify(payload), this.now().toISOString());
     // Comment bodies can carry ticket text: stored, not logged.
-    this.logger.info('sandbox.write', { workItemId: id, operation, ...(operation === 'addComment' ? {} : payload) });
+    this.logger.info('sandbox.write', { workItemId: id, operation, ...(TEXT_OPERATIONS.has(operation) ? {} : payload) });
+    return Number(res.lastInsertRowid);
   }
 }

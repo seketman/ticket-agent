@@ -83,6 +83,21 @@ export interface WorkItemWriter {
   /** At Resolved (M4): Completed Work = `hours` and Remaining Work = 0. A set, not an add: a replay writes the same values. */
   logCompletedWork(id: number, hours: number): Promise<void>;
   addComment(id: number, markdown: string): Promise<void>;
+  /** An HTML comment on the work item (the acceptance test evidence at the merge). */
+  addHtmlComment(id: number, html: string): Promise<void>;
+  /**
+   * Uploads a file as an attachment meant for work item `id` (the upload itself is not linked to it:
+   * addAttachmentRelations does that); returns its id and URL.
+   */
+  uploadAttachment(id: number, fileName: string, bytes: Uint8Array): Promise<UploadedAttachment>;
+  /** Links uploaded attachments to the work item (`AttachedFile` relations), all in one write. */
+  addAttachmentRelations(id: number, attachments: ReadonlyArray<{ url: string; comment: string }>): Promise<void>;
+}
+
+/** A work item attachment as the tracker reports it after an upload. */
+export interface UploadedAttachment {
+  id: string;
+  url: string;
 }
 
 export type WorkItemTracker = WorkItemReader & WorkItemDetailReader & WorkItemWriter;

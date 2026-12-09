@@ -127,7 +127,7 @@ export interface Options {
   /** M4: config overrides applied to the raw config before parsing. */
   raw?: (raw: Record<string, any>) => void;
   /** Tracker writes that fail (by operation) before one succeeds. */
-  failWrites?: Partial<Record<'logCompletedWork' | 'setState' | 'writeFinishDate' | 'writeEstimate', number>>;
+  failWrites?: Partial<Record<'logCompletedWork' | 'setState' | 'writeFinishDate' | 'writeEstimate' | 'addHtmlComment' | 'uploadAttachment', number>>;
 }
 
 /**
@@ -290,6 +290,14 @@ export async function harness(opts: Options = {}) {
     logCompletedWork: async (id: number, hours: number) => {
       maybeFail('logCompletedWork');
       await sandboxWriter.logCompletedWork(id, hours);
+    },
+    addHtmlComment: async (id: number, html: string) => {
+      maybeFail('addHtmlComment');
+      await sandboxWriter.addHtmlComment(id, html);
+    },
+    uploadAttachment: async (id: number, fileName: string, bytes: Uint8Array) => {
+      maybeFail('uploadAttachment');
+      return sandboxWriter.uploadAttachment(id, fileName, bytes);
     },
     setState: async (id: number, state: string) => {
       if (state === config.workItems.states.resolved) maybeFail('setState');

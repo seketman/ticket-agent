@@ -92,7 +92,61 @@ describe('Azure DevOps live writer', () => {
   });
 });
 
+describe('Azure DevOps live writer: acceptance test evidence', () => {
+  it('uploads raw bytes as an attachment, links them as AttachedFile relations in one patch, and posts an HTML comment', async () => {
+    const { http, cfg, calls } = devops((url) =>
+      url.includes('/_apis/wit/attachments') ? json({ id: 'att-1', url: 'https://dev.azure.com/example-org/p1/_apis/wit/attachments/att-1' }) : json({ id: 1 }),
+    );
+    const writer = new AzureDevOpsWorkItemWriter(http, cfg);
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    expect(await writer.uploadAttachment(7, '7-acceptance-1-shot 01.png', bytes)).toEqual({ id: 'att-1', url: 'https://dev.azure.com/example-org/p1/_apis/wit/attachments/att-1' });
+    await writer.addAttachmentRelations(7, [{ url: 'https://dev.azure.com/u1', comment: 'T1: a' }, { url: 'https://dev.azure.com/u2', comment: 'b' }]);
+    await writer.addHtmlComment(7, '<p>evidence</p>');
+
+    const [upload, relations, comment] = calls;
+    expect(upload!.url).toContain('/Example%20Project/_apis/wit/attachments?fileName=7-acceptance-1-shot%2001.png&api-version=7.1');
+    expect(upload!.init.method).toBe('POST');
+    expect((upload!.init.headers as Record<string, string>)['Content-Type']).toBe('application/octet-stream');
+    expect(Buffer.from(upload!.init.body as Uint8Array)).toEqual(bytes);
+
+    expect(relations!.url).toContain('/Example%20Project/_apis/wit/workitems/7?api-version=7.1');
+    expect(relations!.init.method).toBe('PATCH');
+    expect((relations!.init.headers as Record<string, string>)['Content-Type']).toBe('application/json-patch+json');
+    expect(JSON.parse(String(relations!.init.body))).toEqual([
+      { op: 'add', path: '/relations/-', value: { rel: 'AttachedFile', url: 'https://dev.azure.com/u1', attributes: { comment: 'T1: a' } } },
+      { op: 'add', path: '/relations/-', value: { rel: 'AttachedFile', url: 'https://dev.azure.com/u2', attributes: { comment: 'b' } } },
+    ]);
+
+    expect(comment!.url).toContain('/Example%20Project/_apis/wit/workItems/7/comments?format=html&api-version=7.1-preview.4');
+    expect(comment!.init.method).toBe('POST');
+    expect(JSON.parse(String(comment!.init.body))).toEqual({ text: '<p>evidence</p>' });
+  });
+
+  it('refuses an upload answer without an id and an https URL', async () => {
+    const { http, cfg } = devops(() => json({ id: 'att-1', url: 'http://elsewhere/x' }));
+    await expect(new AzureDevOpsWorkItemWriter(http, cfg).uploadAttachment(7, 'a.png', Buffer.from([1]))).rejects.toThrow(/attachment id and https URL/);
+    await expect(new AzureDevOpsWorkItemWriter(http, cfg).uploadAttachment(0, 'a.png', Buffer.from([1]))).rejects.toThrow(/Invalid work item id/);
+  });
+});
+
 describe('sandbox writer', () => {
+  it('records the evidence uploads (name and size, not the bytes), the relations and the HTML comment; the comment is not logged', async () => {
+    const db = openDatabase(':memory:');
+    const logger = silentLogger();
+    const writer = new SandboxWorkItemWriter(db, logger, () => new Date('2026-01-05T10:00:00Z'));
+    const up = await writer.uploadAttachment(5, 'shot-01.png', Buffer.alloc(10));
+    expect(up.url).toMatch(/^https:\/\/sandbox\.invalid\/_apis\/wit\/attachments\/sandbox-\d+\?fileName=shot-01\.png$/);
+    await writer.addAttachmentRelations(5, [{ url: up.url, comment: 'T1' }]);
+    await writer.addHtmlComment(5, '<p>secret-ish evidence</p>');
+    expect(writer.list('5').map((w) => [w.operation, w.payload])).toEqual([
+      ['uploadAttachment', { fileName: 'shot-01.png', size: 10 }],
+      ['addAttachmentRelations', { attachments: [{ url: up.url, comment: 'T1' }] }],
+      ['addHtmlComment', { html: '<p>secret-ish evidence</p>' }],
+    ]);
+    expect(JSON.stringify(logger.lines)).not.toContain('secret-ish evidence');
+    db.close();
+  });
+
   it('records every write locally and sends nothing', async () => {
     const db = openDatabase(':memory:');
     const logger = silentLogger();

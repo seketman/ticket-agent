@@ -1,8 +1,11 @@
 import type { Config } from '../../config/schema.js';
-import type { WorkItemWriter } from '../../core/ports.js';
-import { API_VERSION, type AzureDevOpsHttp } from './http.js';
+import type { UploadedAttachment, WorkItemWriter } from '../../core/ports.js';
+import { API_VERSION, AzureDevOpsHttpError, type AzureDevOpsHttp } from './http.js';
 
 type PatchOp = { op: 'add'; path: string; value: unknown };
+
+/** The work item comments API is still a preview in 7.1. */
+const COMMENTS_API_VERSION = `${API_VERSION}-preview.4`;
 
 const JSON_PATCH = 'application/json-patch+json';
 
@@ -44,8 +47,33 @@ export class AzureDevOpsWorkItemWriter implements WorkItemWriter {
     checkId(id);
     await this.http.request(
       'POST',
-      `${this.projectPath}/_apis/wit/workItems/${id}/comments?format=markdown&api-version=${API_VERSION}-preview.4`,
+      `${this.projectPath}/_apis/wit/workItems/${id}/comments?format=markdown&api-version=${COMMENTS_API_VERSION}`,
       { text: markdown },
+    );
+  }
+
+  /** `format=html`: the text is rendered as HTML (images included), not as markdown. */
+  async addHtmlComment(id: number, html: string): Promise<void> {
+    checkId(id);
+    await this.http.request('POST', `${this.projectPath}/_apis/wit/workItems/${id}/comments?format=html&api-version=${COMMENTS_API_VERSION}`, { text: html });
+  }
+
+  /** `POST _apis/wit/attachments?fileName=`: the raw bytes; the answer is the attachment reference `{id, url}`. */
+  async uploadAttachment(id: number, fileName: string, bytes: Uint8Array): Promise<UploadedAttachment> {
+    checkId(id);
+    const path = `${this.projectPath}/_apis/wit/attachments?fileName=${encodeURIComponent(fileName)}&api-version=${API_VERSION}`;
+    const res = await this.http.request<{ id?: unknown; url?: unknown }>('POST', path, bytes, 'application/octet-stream');
+    if (typeof res?.id !== 'string' || typeof res.url !== 'string' || !/^https:\/\//i.test(res.url)) {
+      throw new AzureDevOpsHttpError('POST /_apis/wit/attachments: the answer has no attachment id and https URL', 200, 'protocol');
+    }
+    return { id: res.id, url: res.url };
+  }
+
+  /** One JSON Patch adding an `AttachedFile` relation per attachment. */
+  addAttachmentRelations(id: number, attachments: ReadonlyArray<{ url: string; comment: string }>): Promise<void> {
+    return this.patch(
+      id,
+      attachments.map((a) => ({ op: 'add', path: '/relations/-', value: { rel: 'AttachedFile', url: a.url, attributes: { comment: a.comment } } })),
     );
   }
 

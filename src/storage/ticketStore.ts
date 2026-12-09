@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { hasColumn } from './db.js';
 import type { TimeRange } from '../core/ports.js';
 import type { SmokeRecord } from '../core/smoke.js';
+import type { EvidenceProgress } from '../core/evidenceComment.js';
 
 /** Ticket state machine states (see the design). */
 export const TICKET_STATES = [
@@ -172,6 +173,11 @@ export interface WorkState {
     issueDone?: boolean;
     /** Completed Work, Remaining Work, Finish Date and the Resolved state were written. */
     trackerDone?: boolean;
+    /**
+     * The acceptance test evidence comment on the work item (v0.13): what was uploaded, linked and posted
+     * (EvidenceProgress), and the outcome once the step is over. One attempt: `failed` is not retried.
+     */
+    evidence?: EvidenceProgress & { outcome?: 'posted' | 'unconfirmed' | 'failed' | 'skipped'; error?: string };
     /** The ticket's metrics were recorded (they read the worktree, so before the removal). */
     metricsDone?: boolean;
     /** The worktree and local branch were removed. */

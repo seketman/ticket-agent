@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { measuredHours, trackingMarker } from '../src/core/codeHostText.js';
 import { MetricsStore } from '../src/storage/metricsStore.js';
-import { cleanupDirs, failed, harness, MONDAY_10, passed } from './helpers/workflowHarness.js';
+import { cleanupDirs, dirs, failed, harness, MONDAY_10, ok, passed, PNG } from './helpers/workflowHarness.js';
 import { workItem } from './helpers/fixtures.js';
 
 afterEach(cleanupDirs);
@@ -56,9 +57,11 @@ describe('M4 workflow: PR, Gate 2 and merge (sandbox code host, real git)', () =
     expect(merge!.payload).toMatchObject({ subject: 'AB#60 - Item 60 (#1)', expectedHeadSha: head });
     expect((await h.host.getPullRequest(1)).state).toBe('merged');
     // Tracker: Completed Work with Remaining Work 0, the Finish Date (the merge), Resolved, in that order after the Gate 1 writes.
-    expect(h.writer.list('60').map((w) => [w.operation, w.payload])).toEqual([
+    expect(h.writer.list('60').map((w) => [w.operation, w.operation === 'addHtmlComment' ? 'html' : w.payload])).toEqual([
       ['setState', { state: 'Active' }],
       ['writeEstimate', { hours: 2, startDate: MONDAY_10.toISOString() }],
+      // The acceptance test evidence (no screenshot kept in this run: no upload), then the resolution.
+      ['addHtmlComment', 'html'],
       ['logCompletedWork', { hours: 0.25, remainingWork: 0 }],
       ['writeFinishDate', { finishDate: MONDAY_10.toISOString() }],
       ['setState', { state: 'Resolved' }],
@@ -539,5 +542,98 @@ describe('M4 workflow: tickets M3 parked', () => {
     expect(t.state).toBe('RESOLVED');
     expect(t.work.completedAt).not.toBe(m3CompletedAt);
     expect(h.writer.list('97').filter((w) => w.operation === 'writeFinishDate').map((w) => w.payload)).toEqual([{ finishDate: t.work.completedAt }]);
+  });
+});
+
+describe('M4 workflow: acceptance test evidence comment at the merge', () => {
+  /** A ticket at Gate 2 whose passed smoke kept two screenshots (T1 and unassigned). */
+  async function withShots(id: number, opts: Parameters<typeof harness>[0] = {}): Promise<H> {
+    const shotsDir = mkdtempSync(path.join(tmpdir(), 'ta-shots-'));
+    dirs.push(shotsDir);
+    return atGate2(id, {
+      screenshotDirs: [shotsDir],
+      smokes: [
+        () => {
+          writeFileSync(path.join(shotsDir, 'a.png'), PNG);
+          writeFileSync(path.join(shotsDir, 'b.png'), PNG);
+          return ok(passed([{ path: path.join(shotsDir, 'a.png'), criterionId: 'T1', caption: 'filtered <rows>' }, { path: path.join(shotsDir, 'b.png'), criterionId: null, caption: 'overview' }]));
+        },
+      ],
+      ...opts,
+    });
+  }
+  const ops = (h: H, id: number) => h.writer.list(String(id)).map((w) => w.operation);
+  const logged = (h: H, event: string) => h.logger.lines.filter((l) => l.event === event);
+
+  it('right after the merge and before the resolution: uploads the kept shots, links them, posts one HTML comment embedding them', async () => {
+    const h = await withShots(110);
+    h.reply(110, 'APPROVE', 'merge');
+    await h.drain();
+    const t = h.store.get('110')!;
+    expect(t.state).toBe('RESOLVED');
+    expect(ops(h, 110)).toEqual(['setState', 'writeEstimate', 'uploadAttachment', 'uploadAttachment', 'addAttachmentRelations', 'addHtmlComment', 'logCompletedWork', 'writeFinishDate', 'setState']);
+    const list = h.writer.list('110');
+    expect(list.filter((w) => w.operation === 'uploadAttachment').map((w) => w.payload)).toEqual([
+      { fileName: '110-acceptance-1-shot-01.png', size: PNG.length },
+      { fileName: '110-acceptance-1-shot-02.png', size: PNG.length },
+    ]);
+    const urls = t.work.merge!.evidence!.uploads.map((u) => u.url);
+    expect((list.find((w) => w.operation === 'addAttachmentRelations')!.payload as { attachments: Array<{ url: string }> }).attachments.map((a) => a.url)).toEqual(urls);
+    const html = (list.find((w) => w.operation === 'addHtmlComment')!.payload as { html: string }).html;
+    // The sandbox code host's PR URL is not http(s): shown as text, not as a link.
+    expect(html).toContain(`Pull request #${t.work.pr!.number} (<code>${t.work.pr!.url}</code>)`);
+    expect(html).toContain(t.work.smoke!.head.slice(0, 12));
+    expect(html).toContain('Verdict: <strong>passed</strong>');
+    expect(html).toContain('<td>Filter by date</td>');
+    expect(html).toContain('Not verified (check by hand)');
+    expect(html).toContain('Label is misaligned');
+    expect(html).toContain(`<img src="${urls[0]!.replace(/&/g, '&amp;')}" alt="T1: filtered &lt;rows&gt;">`);
+    expect(html.indexOf(urls[0]!)).toBeLessThan(html.indexOf('Other screenshots'));
+    expect(html.indexOf('Other screenshots')).toBeLessThan(html.indexOf(urls[1]!));
+    expect(html).toContain('Sandbox mode');
+    expect(t.work.merge!.evidence).toMatchObject({ outcome: 'posted', relations: 'added', comment: 'posted' });
+    expect(logged(h, 'evidence.comment-posted')).toHaveLength(1);
+  });
+
+  it('a replay of the merge (a block after the comment, then RETRY) neither uploads again nor posts a second comment', async () => {
+    const h = await withShots(111, { failWrites: { logCompletedWork: 10 } });
+    h.reply(111, 'APPROVE', 'merge');
+    await h.drain(16);
+    expect(h.store.get('111')!).toMatchObject({ state: 'BLOCKED', previousState: 'MERGING' });
+    h.failWrites.logCompletedWork = 0;
+    h.reply(111, 'RETRY', 'block');
+    await h.drain();
+    expect(h.store.get('111')!.state).toBe('RESOLVED');
+    expect(ops(h, 111).filter((o) => o === 'uploadAttachment')).toHaveLength(2);
+    expect(ops(h, 111).filter((o) => o === 'addAttachmentRelations')).toHaveLength(1);
+    expect(ops(h, 111).filter((o) => o === 'addHtmlComment')).toHaveLength(1);
+  });
+
+  it('a failed comment never blocks the resolution, is not retried, and is mentioned in a block email of the merge', async () => {
+    const h = await withShots(112, { failWrites: { addHtmlComment: 1, logCompletedWork: 10 } });
+    h.reply(112, 'APPROVE', 'merge');
+    await h.drain(16);
+    expect(h.store.get('112')!).toMatchObject({ state: 'BLOCKED', previousState: 'MERGING' });
+    expect(logged(h, 'evidence.comment-failed')).toHaveLength(1);
+    expect(logged(h, 'evidence.comment-failed')[0]!.level).toBe('warn');
+    expect(h.store.get('112')!.work.merge!.evidence).toMatchObject({ outcome: 'failed', error: expect.stringContaining('addHtmlComment') });
+    expect(h.outbox().filter((m) => m.subject.includes('Blocked') && m.body.includes('evidence comment could not be posted'))).toHaveLength(1);
+    h.failWrites.logCompletedWork = 0;
+    h.reply(112, 'RETRY', 'block');
+    await h.drain();
+    expect(h.store.get('112')!.state).toBe('RESOLVED');
+    // One attempt: the uploads are not repeated and no comment is posted later.
+    expect(ops(h, 112).filter((o) => o === 'uploadAttachment')).toHaveLength(2);
+    expect(ops(h, 112)).not.toContain('addHtmlComment');
+    expect(logged(h, 'evidence.comment-failed')).toHaveLength(1);
+  });
+
+  it('a failed upload alone: the ticket still resolves', async () => {
+    const h = await withShots(113, { failWrites: { uploadAttachment: 1 } });
+    h.reply(113, 'APPROVE', 'merge');
+    await h.drain();
+    expect(h.store.get('113')!.state).toBe('RESOLVED');
+    expect(ops(h, 113)).toEqual(['setState', 'writeEstimate', 'logCompletedWork', 'writeFinishDate', 'setState']);
+    expect(h.store.get('113')!.work.merge!.evidence!.outcome).toBe('failed');
   });
 });

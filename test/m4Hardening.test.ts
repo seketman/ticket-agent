@@ -238,7 +238,7 @@ describe('M4 hardening: tracker writes, tracking issue, worktree cleanup', () =>
     await h.drain();
     const t = h.store.get('230')!;
     expect(t).toMatchObject({ state: 'BLOCKED', failedStep: 'tracking-issue', previousState: 'MERGING' });
-    expect(h.writer.list('230').map((w) => w.operation)).toEqual(['setState', 'writeEstimate', 'logCompletedWork', 'writeFinishDate', 'setState']);
+    expect(h.writer.list('230').map((w) => w.operation)).toEqual(['setState', 'writeEstimate', 'addHtmlComment', 'logCompletedWork', 'writeFinishDate', 'setState']);
     expect(t.work.merge).toMatchObject({ trackerDone: true });
     expect(t.work.merge!.issueDone).toBeUndefined();
     // Two waits per failed step (between its 3 attempts), each 2 s or more.

@@ -52,6 +52,7 @@ export class AzureDevOpsHttp {
   /**
    * `pathAndQuery` is relative to the organization URL, e.g. "/_apis/connectionData".
    * `bodyType` defaults to JSON; work-item updates send "application/json-patch+json".
+   * A `Uint8Array` body is sent as is (attachment uploads, "application/octet-stream"); any other is JSON.
    */
   async request<T>(
     method: 'GET' | 'POST' | 'PATCH',
@@ -67,7 +68,7 @@ export class AzureDevOpsHttp {
         Accept: 'application/json',
         ...(body !== undefined ? { 'Content-Type': bodyType } : {}),
       },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      body: body === undefined ? undefined : body instanceof Uint8Array ? (body as Uint8Array<ArrayBuffer>) : JSON.stringify(body),
       redirect: 'manual',
       signal: AbortSignal.timeout(this.timeoutMs),
     });

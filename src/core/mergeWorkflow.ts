@@ -35,6 +35,7 @@ import { CodeHostApiError, type CodeHostIdentity, type CodeHostOperations, type 
 import { type Keyword, parseReply } from './replies.js';
 import { GATE_REPLY } from '../storage/inbox.js';
 import { FINISH_DATE_STEP, mustHold, PhaseError, same } from './workflowShared.js';
+import { postEvidenceComment } from './evidenceComment.js';
 import type { GateReplyPayload, WorkDeps, WorkflowDeps } from './workflow.js';
 
 /**
@@ -651,6 +652,8 @@ export class MergeWorkflow {
       detail = await this.ownedWhileMerging(ticket);
       const id = Number(ticket.id);
       if (!config.sandbox) store.markLiveWrites(ticket.id);
+      // The evidence comment goes first, so the ticket turns Resolved with its evidence on it; it never blocks.
+      if (!state.merge!.evidence?.outcome) await this.postEvidence(ticket, id, state, save);
       try {
         await writer.logCompletedWork(id, state.merge!.hours);
       } catch (err) {
@@ -695,6 +698,54 @@ export class MergeWorkflow {
   }
 
   /**
+   * The acceptance test evidence comment (owner decision 2026-12-09), right
+   * after the merge and before the Completed Work, Finish Date and Resolved
+   * writes, under the same owner check and live-write mark. One attempt: a
+   * failure is logged (`evidence.comment-failed`), recorded, mentioned in a
+   * block email of this merge if one follows, and never blocks the
+   * resolution. A replay continues from what was recorded (no file uploaded
+   * twice, never a second comment).
+   */
+  private async postEvidence(
+    ticket: TicketRow,
+    id: number,
+    state: WorkState,
+    save: (patch: Partial<NonNullable<WorkState['merge']>>) => void,
+  ): Promise<void> {
+    const { config, writer, logger } = this.deps;
+    const record = state.smoke;
+    if (!record || record.verdict !== 'passed') {
+      logger.warn('evidence.skipped', { ticketId: ticket.id, reason: 'no passed acceptance test record' });
+      save({ evidence: { uploads: [], outcome: 'skipped' } });
+      return;
+    }
+    const progress = state.merge!.evidence ?? { uploads: [] };
+    let latest = progress;
+    try {
+      const done = await postEvidenceComment({
+        writer,
+        workItemId: id,
+        record,
+        pr: state.pr!,
+        head: state.merge!.head,
+        progress,
+        sandbox: config.sandbox,
+        save: (p) => {
+          latest = p;
+          save({ evidence: p });
+        },
+      });
+      save({ evidence: { ...latest, outcome: done.outcome } });
+      const fields = { ticketId: ticket.id, uploaded: done.uploaded, skipped: done.skipped.map((s) => `${s.file}: ${s.reason}`) };
+      if (done.outcome === 'posted') logger.info('evidence.comment-posted', fields);
+      else logger.warn('evidence.comment-unconfirmed', fields);
+    } catch (err) {
+      logger.warn('evidence.comment-failed', { ticketId: ticket.id, ...errorFields(err) });
+      save({ evidence: { ...latest, outcome: 'failed', error: message(err) } });
+    }
+  }
+
+  /**
    * A failure in MERGING, said in the owner's terms: after the merge, the PR
    * is merged at <sha> and the code is on the base branch, and RETRY
    * continues from the failed step without merging again; before it, nothing
@@ -713,7 +764,8 @@ export class MergeWorkflow {
       : phase.step === MERGE_UNCONFIRMED_STEP
         ? `Check whether pull request ${pr} merged before replying RETRY; a merged pull request is detected and never merged again.`
         : `Nothing was merged: the agent did not merge pull request ${pr}.`;
-    return new PhaseError(`${phase.message} ${context}`, phase.step, { blockNow: phase.blockNow, ...(phase.retryAfterMs !== undefined ? { retryAfterMs: phase.retryAfterMs } : {}) });
+    const evidence = work?.merge?.evidence?.outcome === 'failed' ? ' The acceptance test evidence comment could not be posted on the work item (log evidence.comment-failed); it is not retried.' : '';
+    return new PhaseError(`${phase.message} ${context}${evidence}`, phase.step, { blockNow: phase.blockNow, ...(phase.retryAfterMs !== undefined ? { retryAfterMs: phase.retryAfterMs } : {}) });
   }
 
   /**
