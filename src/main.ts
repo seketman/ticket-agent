@@ -73,6 +73,8 @@ async function main(argv: string[]): Promise<number> {
 
   switch (command) {
     case 'start':
+      // On Windows this is the console title, which Windows Terminal shows on the tab.
+      process.title = 'Ticket Agent';
       return start(configPath);
     case 'check':
       return check(configPath);
