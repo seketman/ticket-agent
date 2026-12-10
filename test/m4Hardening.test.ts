@@ -495,6 +495,20 @@ describe('M4 hardening: open item 37, sandbox progress at a live startup', () =>
     expect(live.list().map((w) => w.operation)).toContain('mergePullRequest');
   });
 
+  it('RETRY redoes the Gate 1 state write with the active state of the item type', async () => {
+    const h = await atGate2(272, {
+      raw: (r) => (r.workItems.types = { Bug: { states: { new: 'Backlog', active: 'Approved', resolved: 'PRD' } } }),
+      detail: { type: 'Bug' },
+    });
+    goLive(h);
+    expect(await h.workflow.blockSandboxCarryover()).toBe(1);
+    h.reply(272, 'RETRY', 'block');
+    await h.drain();
+    expect(h.store.get('272')!.state).toBe('AWAITING_MERGE');
+    // The sandbox Gate 1 write, then the one redone for real: both the Bug's active state.
+    expect(h.writer.list('272').filter((w) => w.operation === 'setState').map((w) => w.payload)).toEqual([{ state: 'Approved' }, { state: 'Approved' }]);
+  });
+
   it('a ticket blocked in MERGING after a sandbox merge is redone the same way', async () => {
     const h = await atGate2(271, { failWrites: { logCompletedWork: 10 } });
     h.reply(271, 'APPROVE', 'merge');

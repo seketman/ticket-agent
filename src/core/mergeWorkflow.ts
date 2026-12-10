@@ -38,6 +38,7 @@ import { FINISH_DATE_STEP, mustHold, PhaseError, same } from './workflowShared.j
 import { postEvidenceComment } from './evidenceComment.js';
 import { smokeAccepted } from './smoke.js';
 import type { GateReplyPayload, WorkDeps, WorkflowDeps } from './workflow.js';
+import { statesFor } from './workItemTypes.js';
 
 /**
  * M4: what the pull request, Gate 2 and the merge need: the code host (a
@@ -448,6 +449,7 @@ export class MergeWorkflow {
       ticket: { id: ticket.id, title: detail.title, url: detail.url },
       pr,
       hours: { hours: hours.hours, ms: hours.ms, start: hours.start, end: hours.end },
+      resolvedState: statesFor(config.workItems, detail.type).resolved,
       ownerChanges: { used: fresh.ownerChanges, max: config.workflow.maxOwnerChanges },
       tracking,
       textUnsettled,
@@ -671,10 +673,11 @@ export class MergeWorkflow {
         }
         save({}, { finishDateWritten: true });
       }
+      const resolved = statesFor(config.workItems, detail.type).resolved;
       try {
-        await writer.setState(id, config.workItems.states.resolved);
+        await writer.setState(id, resolved);
       } catch (err) {
-        throw new PhaseError(`Could not set the ticket Resolved: ${message(err)}`, 'resolve');
+        throw new PhaseError(`Could not set the ticket to ${resolved}: ${message(err)}`, 'resolve');
       }
       save({ trackerDone: true });
     }

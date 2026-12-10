@@ -13,6 +13,7 @@ import { type AppRunner, type AppSession, AppStartError, type AppStartOptions, t
 import { runProcess } from '../../src/core/process.js';
 import { type SmokeResult } from '../../src/core/smoke.js';
 import { Worker } from '../../src/core/worker.js';
+import { defaultStates, typeStateOverrides } from '../../src/core/workItemTypes.js';
 import { TicketWorkflow } from '../../src/core/workflow.js';
 import { openDatabase } from '../../src/storage/db.js';
 import { Inbox } from '../../src/storage/inbox.js';
@@ -245,6 +246,8 @@ export async function harness(opts: Options = {}) {
   raw.codeHost.clone = { url: upstream };
   opts.raw?.(raw);
   const config = parseConfig(raw);
+  // Every configured resolved state (the default and each type's), for the setState fault injection.
+  const resolvedStates = new Set([defaultStates(config.workItems).resolved, ...typeStateOverrides(config.workItems).map((o) => o.states.resolved)]);
   const db = openDatabase(':memory:');
   let tick = 0;
   const clock = opts.now ?? (() => (opts.clockStepMs ? new Date(MONDAY_10.getTime() + opts.clockStepMs * tick++) : MONDAY_10));
@@ -300,7 +303,7 @@ export async function harness(opts: Options = {}) {
       return sandboxWriter.uploadAttachment(id, fileName, bytes);
     },
     setState: async (id: number, state: string) => {
-      if (state === config.workItems.states.resolved) maybeFail('setState');
+      if (resolvedStates.has(state)) maybeFail('setState');
       await sandboxWriter.setState(id, state);
     },
   });

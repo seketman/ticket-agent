@@ -27,6 +27,18 @@ cp config.example.json config.local.json
 
 Fill in `config.local.json`: every `<placeholder>` in `owner`, `workItems`, `codeHost.repo`, `codeHost.clone.url`, `codeHost.git.remote`, `codeHost.git.protectedRemotes`, `timezone` and `forbiddenTerms` must be real. `codeHost.clone.reference` is optional: set it to an existing clone or delete the key, since a value left as a placeholder is refused. Set `workItems.auth.expiresAt` to the PAT expiry date shown when you created it.
 
+Work item states are set by role: `new` (what the agent picks up; one state name or a list), `active` (written at Gate 1 `APPROVE`) and `resolved` (written at completion). `workItems.states` applies to every type; a type with its own workflow gets its own under `workItems.types`, and `workItems.includeTypes` (optional) limits the types the agent picks up. Type names are case-insensitive. For example:
+
+```json
+"states": { "new": "New", "active": "Active", "resolved": "Resolved" },
+"types": {
+  "Bug": { "states": { "new": "Backlog", "active": "Approved", "resolved": "Done" } }
+},
+"includeTypes": ["Task", "Bug"]
+```
+
+Leave `types` empty and `includeTypes` out to keep one workflow for every type. `includeTypes` applies when items are picked up and the per-type states when they are written: narrowing `includeTypes` does not stop tickets already picked up, and each write (and the state named in a gate email) uses the item's type at that moment. See the design's [Work item types and state roles](docs/design.md#work-item-types-and-state-roles).
+
 Store the PAT:
 
 - **Windows (runner):** keep `"secretRef": "dpapi:azdo"` and store it from PowerShell (see [Entering a secret on Windows](#entering-a-secret-on-windows)). The value is encrypted with DPAPI for your Windows user under `data/<owner-hash>/secrets/`.

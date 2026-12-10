@@ -19,6 +19,7 @@
     "project": "<project>",
     "query": "assigned-and-new",
     "states": { "new": "New", "active": "Active", "resolved": "Resolved" },
+    "types": {},
     "fields": {
       "originalEstimate": "Microsoft.VSTS.Scheduling.OriginalEstimate",
       "remainingWork": "Microsoft.VSTS.Scheduling.RemainingWork",

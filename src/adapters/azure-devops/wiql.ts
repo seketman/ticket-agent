@@ -1,6 +1,7 @@
 import type { Config } from '../../config/schema.js';
+import { defaultStates, typeStateOverrides } from '../../core/workItemTypes.js';
 
-type WorkItemsConfig = Pick<Config['workItems'], 'query' | 'states'>;
+type WorkItemsConfig = Pick<Config['workItems'], 'query' | 'states' | 'types' | 'includeTypes'>;
 
 /** Escapes a value for a single-quoted WIQL string literal. */
 export function wiqlString(value: string): string {
@@ -11,12 +12,31 @@ export function wiqlString(value: string): string {
 function namedQueryConditions(cfg: WorkItemsConfig): string[] {
   switch (cfg.query) {
     case 'assigned-and-new':
-      return [`[System.State] = ${wiqlString(cfg.states.new)}`];
+      return [newStateCondition(cfg)];
     default: {
       const unknown: never = cfg.query;
       throw new Error(`Unknown work-item query "${String(unknown)}"`);
     }
   }
+}
+
+/** `= 'x'` for one value, `IN ('x', 'y')` for several. */
+function oneOf(field: string, values: string[]): string {
+  return values.length === 1 ? `${field} = ${wiqlString(values[0]!)}` : `${field} IN (${values.map(wiqlString).join(', ')})`;
+}
+
+/**
+ * The "new" role as a condition. Without per-type states it is the default
+ * new state alone; with them, each overridden type matches its own new states
+ * and every other type the default ones.
+ */
+function newStateCondition(cfg: WorkItemsConfig): string {
+  const byDefault = oneOf('[System.State]', defaultStates(cfg).new);
+  const overrides = typeStateOverrides(cfg);
+  if (overrides.length === 0) return byDefault;
+  const others = `(${byDefault} AND [System.WorkItemType] NOT IN (${overrides.map((o) => wiqlString(o.type)).join(', ')}))`;
+  const own = overrides.map((o) => `([System.WorkItemType] = ${wiqlString(o.type)} AND ${oneOf('[System.State]', o.states.new)})`);
+  return `(${[others, ...own].join(' OR ')})`;
 }
 
 /**
@@ -29,6 +49,7 @@ export function buildAssignedWiql(cfg: WorkItemsConfig, ownerEmail: string, proj
   const conditions = [
     `[System.AssignedTo] = ${wiqlString(ownerEmail)}`,
     `[System.TeamProject] = ${wiqlString(project)}`,
+    ...(cfg.includeTypes ? [oneOf('[System.WorkItemType]', cfg.includeTypes)] : []),
     ...namedQueryConditions(cfg),
   ];
   // Newest first, so the per-poll cap never starves new assignments behind a backlog.

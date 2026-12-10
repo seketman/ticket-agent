@@ -47,6 +47,8 @@ describe('M4 workflow: PR, Gate 2 and merge (sandbox code host, real git)', () =
     expect(mail!.body).toContain('0.25');
     expect(mail!.body).toContain('APPROVE hours=');
     expect(mail!.body).toContain('CHANGES');
+    expect(mail!.body).toContain('sets the ticket to Resolved.');
+    expect(h.outbox().find((m) => m.subject.includes('Estimate'))!.body).toContain('Approving sets the ticket to Active,');
 
     h.reply(60, 'APPROVE', 'merge');
     await h.drain();
@@ -74,6 +76,20 @@ describe('M4 workflow: PR, Gate 2 and merge (sandbox code host, real git)', () =
     expect(h.identity.calls).toBeGreaterThanOrEqual(writes(h).length);
     expect(h.events()).toEqual(expect.arrayContaining(['pr.pushed', 'pr.opened', 'gate.sent', 'ticket.merge-approved', 'merge.merged', 'ticket.resolved']));
     expect(h.inbox.pendingCount()).toBe(0);
+  });
+
+  it('a type with its own states: Gate 1 APPROVE writes its active state and the completion its resolved state, and the gate emails name them', async () => {
+    const h = await atGate2(61, {
+      raw: (r) => (r.workItems.types = { bug: { states: { new: 'Backlog', active: 'Approved', resolved: 'PRD' } } }),
+      detail: { type: 'Bug' },
+    });
+    const gate1 = h.outbox().find((m) => m.subject.includes('Estimate'))!;
+    expect(gate1.body).toContain('Approving sets the ticket to Approved,');
+    expect(gate2(h)[0]!.body).toContain('sets the ticket to PRD.');
+    h.reply(61, 'APPROVE', 'merge');
+    await h.drain();
+    expect(h.store.get('61')!.state).toBe('RESOLVED');
+    expect(h.writer.list('61').filter((w) => w.operation === 'setState').map((w) => w.payload)).toEqual([{ state: 'Approved' }, { state: 'PRD' }]);
   });
 
   it('APPROVE hours=<n> overrides the measured hours; with a moving clock the measured hours come from the Start Date to Gate 2', async () => {

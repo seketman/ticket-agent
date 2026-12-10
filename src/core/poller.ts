@@ -5,6 +5,7 @@ import { patExpiryStatus } from './patExpiry.js';
 import { isAuthFailure, type WorkItemReader } from './ports.js';
 import { isInsideRunWindow, type RunWindow } from './runWindow.js';
 import { DAY_MS, HOUR_MS } from './time.js';
+import { isIncludedType } from './workItemTypes.js';
 
 /** Every reason the loop can stop by itself. Also the allowlist for the heartbeat's published `reason`. */
 export const POLLER_HALT_REASONS = ['pat-expired'] as const;
@@ -25,6 +26,11 @@ export interface PollerDeps {
   timezone: string;
   runWindow: RunWindow;
   intervalSeconds: number;
+  /**
+   * The ingested types (`workItems.includeTypes`), re-checked here on each item
+   * the reader returns, as the adapter's query already filters on them. Unset: every type.
+   */
+  includeTypes?: readonly string[];
   /** PAT expiry to re-check while running. Omit to skip the check. */
   patExpiry?: { expiresAt: string; warnDays: number };
   now?: () => Date;
@@ -83,6 +89,8 @@ export class AssignmentPoller {
   private lastPollAt: string | null = null;
   private lastPollOk: boolean | null = null;
   private lastExpiryWarningAt = Number.NEGATIVE_INFINITY;
+  /** Work item ids already logged as of a type not included. */
+  private readonly notIncludedLogged = new Set<number>();
   private readonly now: () => Date;
   private signalHalted!: (reason: PollerHaltReason) => void;
   /**
@@ -115,6 +123,14 @@ export class AssignmentPoller {
     this.recordPoll(startedAt, true);
     const added: number[] = [];
     for (const item of items) {
+      if (!isIncludedType(this.deps, item.type)) {
+        // Once per item and process: the item stays in every poll's results until it changes.
+        if (!this.notIncludedLogged.has(item.id)) {
+          this.notIncludedLogged.add(item.id);
+          logger.warn('inbox.type-not-included', { workItemId: item.id, type: item.type });
+        }
+        continue;
+      }
       if (inbox.recordNewAssignment(item)) {
         added.push(item.id);
         logger.info('inbox.new-assignment', { workItemId: item.id, type: item.type, state: item.state });

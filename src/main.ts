@@ -34,6 +34,7 @@ import { Inbox } from './storage/inbox.js';
 import { MetricsStore } from './storage/metricsStore.js';
 import { TicketStore } from './storage/ticketStore.js';
 import { formatMetrics } from './core/metrics.js';
+import { isIncludedType } from './core/workItemTypes.js';
 import { SECRET_NAME, secretValueProblem } from './secrets/secretStore.js';
 
 /** The package root, from dist/main.js or src/main.ts alike. */
@@ -216,7 +217,7 @@ async function check(configPath: string): Promise<number> {
   assertNoApiKey(process.env);
   const adapters = await buildAdapters(config, createSecretStore(paths), logger);
   await preflight(config, adapters, logger);
-  const items = await adapters.workItems.findNewAssignments();
+  const items = (await adapters.workItems.findNewAssignments()).filter((i) => isIncludedType(config.workItems, i.type));
   process.stdout.write(`Checks passed. ${items.length} new assignment(s) for the owner right now:\n`);
   for (const i of items) process.stdout.write(`  #${i.id} [${i.type}] ${i.title}\n`);
   const heartbeatOk = await checkHeartbeat(config, adapters);

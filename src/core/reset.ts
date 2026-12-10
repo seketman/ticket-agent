@@ -116,14 +116,14 @@ const TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
  * Why a ticket has progress that reached the tracker or the code host for
  * real, or may have (a mode the database cannot tell), or null when all of it
  * was sandbox-only. Reset refuses such a ticket: forgetting it locally would
- * leave real writes (an Active state, an estimate, a branch, a PR) the agent
+ * leave real writes (a Gate 1 state, an estimate, a branch, a PR) the agent
  * no longer knows about.
  */
 export function liveProgress(ticket: TicketRow, trackerWriteOps: readonly string[], approved: boolean): string | null {
   const w = ticket.work;
   if (w.liveWrites) return 'a live tracker or code-host write was attempted for it, so it may have reached the tracker or GitHub';
   if (w.hostMode === 'live') return 'its push, pull request or merge was made in live mode, on GitHub';
-  if (w.trackerMode === 'live') return 'its Gate 1 writes (Active, Original Estimate, Start Date) were sent to the tracker in live mode';
+  if (w.trackerMode === 'live') return 'its Gate 1 writes (state, Original Estimate, Start Date) were sent to the tracker in live mode';
   if (w.sandboxCarryover) return 'its sandbox progress was already redone in live mode';
   if ((w.pushedHead || w.pr || w.merge || w.supersededPrs?.length) && w.hostMode !== 'sandbox') {
     return 'it has code-host progress with no recorded mode, so it may exist on GitHub';

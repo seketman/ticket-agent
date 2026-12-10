@@ -82,6 +82,73 @@ export const secretRef = z
  */
 export const WORK_ITEM_QUERIES = ['assigned-and-new'] as const;
 
+/** At most this many type names, `new` states, or `types` entries. */
+const MAX_WORK_ITEM_NAMES = 50;
+
+/**
+ * A tracker name (a work item type or a state), as the tracker shows it: at
+ * most 128 characters, no control characters, no leading or trailing space.
+ */
+const trackerName = (what: string) =>
+  z
+    .string()
+    .max(128, `a ${what} name may be at most 128 characters`)
+    .regex(/^\S(?:.*\S)?$/s, `a ${what} name may not be empty or start or end with a space`)
+    .refine((n) => !/[\x00-\x1f\x7f]/.test(n), { message: `a ${what} name may not contain control characters` });
+
+/** A work item type name. Matched case-insensitively. */
+const workItemTypeName = trackerName('work item type');
+const stateName = trackerName('state');
+
+/** Refuses names that differ only by case: the trackers match type names case-insensitively. */
+function noCaseDuplicates(names: string[], ctx: z.RefinementCtx, pathOf: (name: string, i: number) => PropertyKey[]): void {
+  const seen = new Map<string, string>();
+  names.forEach((name, i) => {
+    const other = seen.get(name.toLowerCase());
+    if (other !== undefined) {
+      ctx.addIssue({ code: 'custom', path: pathOf(name, i), message: `duplicates "${other}": work item type names are case-insensitive` });
+    }
+    seen.set(name.toLowerCase(), name);
+  });
+}
+
+/**
+ * The tracker state names for the three roles the agent knows: `new` (read:
+ * not started; one name or several), `active` (written at Gate 1 APPROVE) and
+ * `resolved` (written at completion).
+ */
+const workItemStates = z.object({
+  new: z.union([stateName, z.array(stateName).min(1).max(MAX_WORK_ITEM_NAMES)]),
+  active: stateName,
+  resolved: stateName,
+});
+export type WorkItemStates = z.infer<typeof workItemStates>;
+
+/**
+ * Per work-item type settings, for types with their own workflow. Keys are
+ * type names; a type without an entry (or without `states`) uses `workItems.states`.
+ */
+const workItemTypes = z
+  .record(z.string(), z.object({ states: workItemStates.optional() }).strict())
+  .default({})
+  .superRefine((types, ctx) => {
+    const names = Object.keys(types);
+    if (names.length > MAX_WORK_ITEM_NAMES) ctx.addIssue({ code: 'custom', path: [], message: `at most ${MAX_WORK_ITEM_NAMES} types` });
+    // Keys checked here rather than as the record's key schema, which reports only "Invalid key in record".
+    for (const name of names) {
+      for (const issue of workItemTypeName.safeParse(name).error?.issues ?? []) ctx.addIssue({ code: 'custom', path: [name], message: issue.message });
+    }
+    noCaseDuplicates(names, ctx, (name) => [name]);
+  });
+
+/** Optional allowlist: when set, only work items of these types are ingested. */
+const includeTypes = z
+  .array(workItemTypeName)
+  .min(1, 'leave includeTypes out to ingest every type')
+  .max(MAX_WORK_ITEM_NAMES)
+  .optional()
+  .superRefine((names, ctx) => names && noCaseDuplicates(names, ctx, (_, i) => [i]));
+
 const fieldRef = z.string().regex(/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/, 'expected a field reference name');
 
 /**
@@ -451,7 +518,9 @@ export const configSchema = z
       organizationUrl: azureDevOpsOrgUrl,
       project: z.string().min(1),
       query: z.enum(WORK_ITEM_QUERIES),
-      states: z.object({ new: z.string().min(1), active: z.string().min(1), resolved: z.string().min(1) }),
+      states: workItemStates,
+      types: workItemTypes,
+      includeTypes,
       fields: z.object({
         originalEstimate: fieldRef,
         remainingWork: fieldRef,

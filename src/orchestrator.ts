@@ -741,6 +741,7 @@ export async function startOrchestrator(config: Config, baseDir: string, deps: O
       timezone: config.timezone,
       runWindow: runWindowOf(config),
       intervalSeconds: config.polling.intervalSeconds,
+      includeTypes: config.workItems.includeTypes,
       patExpiry: { expiresAt: config.workItems.auth.expiresAt, warnDays: config.auth.expiryWarnDays },
     });
     poller.start();
