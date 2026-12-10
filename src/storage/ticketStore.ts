@@ -217,6 +217,11 @@ export interface WorkState {
     hours: number;
     hoursOverridden: boolean;
     mergeSha?: string;
+    /**
+     * When the merge was recorded (ISO 8601 UTC), saved with mergeSha: the `{mergeDate}` of the resolved
+     * state's fields, the same on a replay. Absent on a merge recorded before v0.21 (then set at the write).
+     */
+    mergedAt?: string;
     /** The tracking-issue block was appended (or no tracking issue is configured); runs after the tracker writes. */
     issueDone?: boolean;
     /** Completed Work, Remaining Work, Finish Date and the Resolved state were written. */

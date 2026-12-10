@@ -38,7 +38,7 @@ import { FINISH_DATE_STEP, mustHold, PhaseError, same } from './workflowShared.j
 import { postEvidenceComment } from './evidenceComment.js';
 import { smokeAccepted } from './smoke.js';
 import type { GateReplyPayload, WorkDeps, WorkflowDeps } from './workflow.js';
-import { statesFor } from './workItemTypes.js';
+import { fieldsFor, STATE_FIELD_TOKEN_TEXT, stateFieldsFor, statesFor } from './workItemTypes.js';
 
 /**
  * M4: what the pull request, Gate 2 and the merge need: the code host (a
@@ -450,6 +450,7 @@ export class MergeWorkflow {
       pr,
       hours: { hours: hours.hours, ms: hours.ms, start: hours.start, end: hours.end },
       resolvedState: statesFor(config.workItems, detail.type).resolved,
+      resolvedFields: stateFieldsFor(config.workItems, detail.type, 'resolved').map((f) => ({ name: f.name, value: STATE_FIELD_TOKEN_TEXT[f.token] })),
       ownerChanges: { used: fresh.ownerChanges, max: config.workflow.maxOwnerChanges },
       tracking,
       textUnsettled,
@@ -649,8 +650,9 @@ export class MergeWorkflow {
     };
     if (!state.merge.mergeSha) {
       const mergeSha = await this.squashMerge(ticket, detail, work, ch, state);
+      const mergedAt = this.now().toISOString();
       // The completion time: kept when M3 already wrote it at SMOKE_PASSED.
-      save({ mergeSha }, { completedAt: state.completedAt ?? this.now().toISOString() });
+      save({ mergeSha, mergedAt }, { completedAt: state.completedAt ?? mergedAt });
       logger.info('merge.merged', { ticketId: ticket.id, pr: state.pr!.number, mergeSha });
     }
     if (!state.merge!.trackerDone) {
@@ -674,8 +676,11 @@ export class MergeWorkflow {
         save({}, { finishDateWritten: true });
       }
       const resolved = statesFor(config.workItems, detail.type).resolved;
+      // The merge time as recorded, so a retry writes the same value; a merge recorded before v0.21 gets it now, once.
+      if (!state.merge!.mergedAt) save({ mergedAt: this.now().toISOString() });
+      const fields = fieldsFor(config.workItems, detail.type, 'resolved', { '{mergeDate}': state.merge!.mergedAt! });
       try {
-        await writer.setState(id, resolved);
+        await writer.setState(id, resolved, fields);
       } catch (err) {
         throw new PhaseError(`Could not set the ticket to ${resolved}: ${message(err)}`, 'resolve');
       }

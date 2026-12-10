@@ -12,6 +12,8 @@ export interface Gate1Input {
   analysis: Analysis;
   /** The tracker state APPROVE sets: the item type's `active` state. */
   activeState: string;
+  /** The fields written with that state (`workItems.stateFields`), each value as text. */
+  activeFields?: StateFieldText[];
   nonce: string;
   /** Accepted keyword sets; the first is English. */
   keywords: Array<Record<Keyword, string>>;
@@ -31,6 +33,18 @@ const numbered = (items: string[]) =>
     ? `<p>Answer by number (1., 2., …) in a free-text reply.</p><ol>${items.map((i) => `<li>${escapeHtml(i)}</li>`).join('')}</ol>`
     : '<p><em>None.</em></p>';
 
+/** A field written with a state change, its value as text (e.g. "the merge date"). */
+export interface StateFieldText {
+  name: string;
+  value: string;
+}
+
+/** ", writing <name> = <value> and … in the same update", or nothing. Escaped. */
+function withFields(fields: StateFieldText[] | undefined): string {
+  if (!fields?.length) return '';
+  return `, writing ${fields.map((f) => `${escapeHtml(f.name)} = ${escapeHtml(f.value)}`).join(' and ')} in the same update`;
+}
+
 /**
  * Gate 1: estimate in hours and open questions. No date range: approving sets
  * the Start Date to the approval time, and the Finish Date is written when the
@@ -45,7 +59,7 @@ export function gate1Email(input: Gate1Input): OutgoingMail {
     `<p><a href="${escapeHtml(input.ticket.url)}">#${input.ticket.id} ${escapeHtml(input.ticket.title)}</a></p>`,
     `<h4>Summary</h4><p>${escapeHtml(a.summary)}</p>`,
     `<h4>Estimate</h4><p><strong>${a.estimateHours} h</strong></p>`,
-    `<p>Approving sets the ticket to ${escapeHtml(input.activeState)}, with this estimate and the approval time as its Start Date. The Finish Date is written when the work is done.</p>`,
+    `<p>Approving sets the ticket to ${escapeHtml(input.activeState)}${withFields(input.activeFields)}, with this estimate and the approval time as its Start Date. The Finish Date is written when the work is done.</p>`,
     `<h4>Approach</h4><p>${escapeHtml(a.approach).replace(/\n/g, '<br>')}</p>`,
     `<h4>Open questions</h4>${numbered(a.questions)}`,
     `<h4>Risks</h4>${list(a.risks)}`,
@@ -199,6 +213,8 @@ export interface Gate2Input extends WorkSummaryInput {
   hours: { hours: number; start: string; end: string; ms: number };
   /** The tracker state APPROVE sets after the merge: the item type's `resolved` state. */
   resolvedState: string;
+  /** The fields written with that state (`workItems.stateFields`), each value as text. */
+  resolvedFields?: StateFieldText[];
   /** The CHANGES replies so far, and the limit. */
   ownerChanges: { used: number; max: number };
   /** The block that will be appended to the tracking issue after the merge, or null when none is configured. */
@@ -236,7 +252,7 @@ export function gate2Email(input: Gate2Input): OutgoingMail {
       ? '<p><strong>Note:</strong> this ticket was worked in sandbox mode and its pull request was redone live, so the measured hours include the time it waited in sandbox mode inside the run window. Reply «APPROVE hours=&lt;n&gt;» to log the hours the work really took.</p>'
       : '',
     input.textUnsettled ? '<p><strong>Note:</strong> a repository workflow kept rewriting the pull request title or body; the agent sets them again right before the merge.</p>' : '',
-    `<h4>Hours to log</h4><p><strong>${input.hours.hours} h</strong> (measured: ${measured} h of run-window time from the Start Date ${e(input.hours.start)} to this email ${e(input.hours.end)}; only time inside the run window counts, your waits at the gates inside it included, while nights, days outside the run window and holidays are left out; rounded to the nearest quarter hour). Approving writes them as Completed Work, sets Remaining Work to 0, writes the Finish Date and sets the ticket to ${e(input.resolvedState)}.</p>`,
+    `<h4>Hours to log</h4><p><strong>${input.hours.hours} h</strong> (measured: ${measured} h of run-window time from the Start Date ${e(input.hours.start)} to this email ${e(input.hours.end)}; only time inside the run window counts, your waits at the gates inside it included, while nights, days outside the run window and holidays are left out; rounded to the nearest quarter hour). Approving writes them as Completed Work, sets Remaining Work to 0, writes the Finish Date and sets the ticket to ${e(input.resolvedState)}${withFields(input.resolvedFields)}.</p>`,
     input.tracking
       ? `<h4>Tracking issue</h4><p>After the merge this block is appended to the end of ${e(input.tracking.issue)} (the merge commit fills in the sha):</p><pre>${e(input.tracking.preview)}</pre>`
       : '',

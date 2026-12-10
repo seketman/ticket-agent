@@ -75,7 +75,11 @@ export interface WorkItemDetailReader {
 
 /** Write side. Orchestrator-only; the model never holds these permissions. */
 export interface WorkItemWriter {
-  setState(id: number, state: string): Promise<void>;
+  /**
+   * Sets the state; `fields` (field name → value, from `workItems.stateFields`) go in the same update,
+   * for workflow rules that require them on that transition.
+   */
+  setState(id: number, state: string, fields?: Readonly<Record<string, string>>): Promise<void>;
   /** At APPROVE: Original Estimate and Start Date (ISO 8601 UTC, the approval time). No Finish Date. */
   writeEstimate(id: number, hours: number, startDate: string): Promise<void>;
   /** At completion (M4: the Resolved point): Finish Date (ISO 8601 UTC). */

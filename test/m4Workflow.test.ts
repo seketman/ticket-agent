@@ -335,6 +335,73 @@ describe('M4 workflow: PR, Gate 2 and merge (sandbox code host, real git)', () =
     expect(h.writer.list('73').filter((w) => w.operation === 'writeFinishDate')).toHaveLength(1);
   });
 
+  it('state fields: the resolved state carries the merge date in the same write, and a retry after a refused state change writes the recorded merge date, not the retry time', async () => {
+    const DUE = 'Microsoft.VSTS.Scheduling.DueDate';
+    const h = await atGate2(76, {
+      clockStepMs: 1000,
+      failWrites: { setState: 1 },
+      raw: (r) => (r.workItems.types = { Bug: { states: { new: 'Backlog', active: 'Approved', resolved: 'DEV' }, stateFields: { resolved: { [DUE]: '{mergeDate}' } } } }),
+      detail: { type: 'Bug' },
+    });
+    expect(gate2(h)[0]!.body).toContain(`sets the ticket to DEV, writing ${DUE} = the merge date in the same update.`);
+    expect(h.outbox().find((m) => m.subject.includes('Estimate'))!.body).toContain('Approving sets the ticket to Approved, with');
+    h.reply(76, 'APPROVE', 'merge');
+    await h.drain();
+    const t = h.store.get('76')!;
+    expect(t.state).toBe('RESOLVED');
+    expect(h.events()).toContain('event.failed');
+    expect(writes(h, 'merge')).toHaveLength(1);
+    const mergedAt = t.work.merge!.mergedAt!;
+    expect(mergedAt).toBe(t.work.completedAt);
+    const states = h.writer.list('76').filter((w) => w.operation === 'setState');
+    // Gate 1 has no fields configured; the refused attempt is not recorded; the retry sends the state and the field together.
+    expect(states.map((w) => w.payload)).toEqual([{ state: 'Approved' }, { state: 'DEV', fields: { [DUE]: mergedAt } }]);
+    expect(Date.parse(states[1]!.recordedAt)).toBeGreaterThan(Date.parse(mergedAt));
+  });
+
+  it('state fields: the active state at Gate 1 APPROVE carries the approval date (the Start Date), and Gate 1 names the field', async () => {
+    const h = await atGate2(78, { raw: (r) => (r.workItems.stateFields = { active: { 'Custom.Approved': '{approvalDate}' } }) });
+    expect(h.outbox().find((m) => m.subject.includes('Estimate'))!.body).toContain('Approving sets the ticket to Active, writing Custom.Approved = the approval date in the same update, with');
+    expect(h.writer.list('78').find((w) => w.operation === 'setState')!.payload).toEqual({ state: 'Active', fields: { 'Custom.Approved': h.store.approvalStart('78') } });
+  });
+
+  it('state fields: a merge recorded before v0.21 (no mergedAt) gets the time of its first resolved write, kept for later retries', async () => {
+    const DUE = 'Microsoft.VSTS.Scheduling.DueDate';
+    const h = await atGate2(77, { clockStepMs: 1000, failWrites: { setState: 2 }, raw: (r) => (r.workItems.stateFields = { resolved: { [DUE]: '{mergeDate}' } }) });
+    h.reply(77, 'APPROVE', 'merge');
+    // Merge done, then drop mergedAt as an older version would have recorded it.
+    const realSave = h.store.saveWork.bind(h.store);
+    let dropped = false;
+    h.store.saveWork = ((id: string, work: Parameters<typeof realSave>[1]) => {
+      if (!dropped && work.merge?.mergeSha && work.merge.mergedAt) {
+        dropped = true;
+        return realSave(id, { ...work, merge: { ...work.merge, mergedAt: undefined } });
+      }
+      return realSave(id, work);
+    }) as typeof h.store.saveWork;
+    await h.drain();
+    const t = h.store.get('77')!;
+    expect(t.state).toBe('RESOLVED');
+    // Two refused attempts, then the accepted one: all three send the time persisted by the first, though the clock moved.
+    const sent = h.setStateAttempts.filter((a) => a.state === 'Resolved').map((a) => a.fields?.[DUE]);
+    expect(sent).toHaveLength(3);
+    expect(Date.parse(sent[0]!)).toBeGreaterThan(Date.parse(t.work.completedAt!));
+    expect(sent).toEqual([sent[0], sent[0], sent[0]]);
+    expect(t.work.merge!.mergedAt).toBe(sent[0]);
+    expect(h.writer.list('77').filter((w) => w.operation === 'setState').at(-1)!.payload).toEqual({ state: 'Resolved', fields: { [DUE]: sent[0] } });
+  });
+
+  it('state fields: a Gate 1 APPROVE whose state write is refused sends the same {approvalDate} on the retry', async () => {
+    const h = await atGate2(79, { clockStepMs: 1000, failWrites: { setStateActive: 1 }, raw: (r) => (r.workItems.stateFields = { active: { 'Custom.Approved': '{approvalDate}' } }) });
+    expect(h.events()).toContain('event.failed');
+    const start = h.store.approvalStart('79')!;
+    expect(h.setStateAttempts.filter((a) => a.state === 'Active')).toEqual([
+      { state: 'Active', fields: { 'Custom.Approved': start } },
+      { state: 'Active', fields: { 'Custom.Approved': start } },
+    ]);
+    expect(h.writer.list('79').find((w) => w.operation === 'setState')!.payload).toEqual({ state: 'Active', fields: { 'Custom.Approved': start } });
+  });
+
   it('with a moving clock, the Finish Date and the metrics end at the merge, after Gate 2', async () => {
     const h = await atGate2(74, { clockStepMs: 1000 });
     const sentAt = h.store.openGateForTicket('74', 'merge')!.sentAt;

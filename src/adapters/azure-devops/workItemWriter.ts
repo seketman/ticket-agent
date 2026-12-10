@@ -24,8 +24,9 @@ export class AzureDevOpsWorkItemWriter implements WorkItemWriter {
     this.projectPath = '/' + encodeURIComponent(cfg.project);
   }
 
-  setState(id: number, state: string): Promise<void> {
-    return this.patch(id, [field('System.State', state)]);
+  /** One JSON Patch: the state and its fields together, since the tracker checks its rules on that update. */
+  setState(id: number, state: string, fields: Readonly<Record<string, string>> = {}): Promise<void> {
+    return this.patch(id, [field('System.State', state), ...Object.entries(fields).map(([name, value]) => field(name, value))]);
   }
 
   writeEstimate(id: number, hours: number, startDate: string): Promise<void> {

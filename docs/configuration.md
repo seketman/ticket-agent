@@ -44,7 +44,8 @@ All settings live in `config.local.json`, which is git-ignored; start from `cp c
 | `workItems.project` | string | required | |
 | `workItems.query` | `"assigned-and-new"` | required | A named query, never raw WIQL; code always adds `[System.AssignedTo] = owner.email`. |
 | `workItems.states` | `{ new, active, resolved }` | required | The default state of each role; `new` may be a list. See [below](#work-item-types-and-state-roles). |
-| `workItems.types` | map of type → `{ states? }` | default `{}` | Types with their own workflow (names case-insensitive). |
+| `workItems.stateFields` | `{ active?, resolved? }`, each a map of field → token | optional | Fields written in the same update as the role's state. See [below](#state-fields). |
+| `workItems.types` | map of type → `{ states?, stateFields? }` | default `{}` | Types with their own workflow (names case-insensitive). |
 | `workItems.includeTypes` | string[] | optional | Only these types are ingested; leave out for every type. |
 | `workItems.fields.originalEstimate` | field reference | required | E.g. `Microsoft.VSTS.Scheduling.OriginalEstimate`. |
 | `workItems.fields.remainingWork` | field reference | required | E.g. `Microsoft.VSTS.Scheduling.RemainingWork`. |
@@ -80,6 +81,28 @@ Work item states are set by role:
 Leave `types` empty and `includeTypes` out to keep one workflow for every type.
 
 **When they apply.** `includeTypes` applies when items are picked up and the per-type states when they are written. Narrowing `includeTypes` does not stop tickets already picked up, and each write (and the state named in a gate email) uses the item's type at that moment. See the design's [Work item types and state roles](design.md#work-item-types-and-state-roles).
+
+### State fields
+
+Some trackers refuse a state change until a field is filled (for example a due date required when a bug is resolved). `stateFields` names fields to write **in the same update** as a role's state, always, overwriting any value. Values are tokens, not literals:
+
+| Token | Role | Value |
+|---|---|---|
+| `{approvalDate}` | `active` | The Start Date written with the same approval (the reply's receipt time; the current time in the rare case it is out of range). |
+| `{mergeDate}` | `resolved` | When the agent recorded the merge, kept for retries. Usually right after its merge call; for a PR found already merged (or merged despite an error) it is when the agent read it, which can be later than the real merge. |
+
+Both are ISO 8601 UTC, written like the Start and Finish Dates. `workItems.stateFields` applies to every type; `workItems.types.<type>.stateFields` is merged over it, field by field. For example, a bug resolved to `DEV` must carry a due date:
+
+```json
+"types": {
+  "Bug": {
+    "states": { "new": "New", "active": "Active", "resolved": "DEV" },
+    "stateFields": { "resolved": { "Microsoft.VSTS.Scheduling.DueDate": "{mergeDate}" } }
+  }
+}
+```
+
+An unknown token, a token of the other role, a literal value, `System.State`, an invalid or case-duplicate field name or more than 20 fields per role stop startup. Field names are not checked against the tracker at startup: a wrong one fails the state write. Gate emails name the fields written with the state.
 
 ## `codeHost`
 

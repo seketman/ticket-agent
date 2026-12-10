@@ -53,7 +53,7 @@ import { escapeHtml } from './html.js';
 import { type CalibrationEntry, calibrationEntry, computeTimings, type LocStats, parseNumstat, snapshotTitle } from './metrics.js';
 import { MetricsStore } from '../storage/metricsStore.js';
 import { deployNoteText } from './codeHostText.js';
-import { statesFor } from './workItemTypes.js';
+import { fieldsFor, STATE_FIELD_TOKEN_TEXT, stateFieldsFor, statesFor } from './workItemTypes.js';
 import {
   type AppOutput,
   type AppRunner,
@@ -500,7 +500,7 @@ export class TicketWorkflow {
     // Writes first, state last: a replay after a crash repeats the same writes, never skips them.
     // Live: the attempt is recorded before anything is sent, so a crash before trackerMode is saved still leaves a trace.
     if (!config.sandbox) store.markLiveWrites(ticket.id);
-    await writer.setState(id, statesFor(config.workItems, detail.type).active);
+    await writer.setState(id, statesFor(config.workItems, detail.type).active, fieldsFor(config.workItems, detail.type, 'active', { '{approvalDate}': startDate }));
     await writer.writeEstimate(id, analysis.estimateHours, startDate);
     transaction(this.deps.db, () => {
       // The Start Date is kept with the reply: Gate 2 measures the hours to log from it.
@@ -1932,7 +1932,7 @@ export class TicketWorkflow {
       if (!startDate) throw new PhaseError('No Start Date is recorded for this ticket, so the Gate 1 writes cannot be redone.', SANDBOX_CARRYOVER_STEP, { blockNow: true });
       // Idempotent writes, before the state change: a replay repeats them. The attempt is recorded first (live mode only here).
       store.markLiveWrites(ticket.id);
-      await writer.setState(id, statesFor(config.workItems, detail.type).active);
+      await writer.setState(id, statesFor(config.workItems, detail.type).active, fieldsFor(config.workItems, detail.type, 'active', { '{approvalDate}': startDate }));
       await writer.writeEstimate(id, analysisSchema.parse(ticket.analysis).estimateHours, startDate);
     }
     transaction(this.deps.db, () => {
@@ -2002,6 +2002,7 @@ export class TicketWorkflow {
       ticket: { id: detail.id, title: detail.title, url: detail.url },
       analysis,
       activeState: statesFor(config.workItems, detail.type).active,
+      activeFields: stateFieldsFor(config.workItems, detail.type, 'active').map((f) => ({ name: f.name, value: STATE_FIELD_TOKEN_TEXT[f.token] })),
       nonce,
       keywords: this.ownerKeywords(),
       sandbox: config.sandbox,

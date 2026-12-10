@@ -128,7 +128,7 @@ export interface Options {
   /** M4: config overrides applied to the raw config before parsing. */
   raw?: (raw: Record<string, any>) => void;
   /** Tracker writes that fail (by operation) before one succeeds. */
-  failWrites?: Partial<Record<'logCompletedWork' | 'setState' | 'writeFinishDate' | 'writeEstimate' | 'addHtmlComment' | 'uploadAttachment', number>>;
+  failWrites?: Partial<Record<'logCompletedWork' | 'setState' | 'setStateActive' | 'writeFinishDate' | 'writeEstimate' | 'addHtmlComment' | 'uploadAttachment', number>>;
 }
 
 /**
@@ -268,6 +268,8 @@ export async function harness(opts: Options = {}) {
   let failFinishDate = opts.failFinishDate ?? 0;
   /** Every Finish Date the workflow tried to write, failed or not. */
   const finishDateAttempts: string[] = [];
+  /** Every state write the workflow tried, failed or not, with its fields. */
+  const setStateAttempts: Array<{ state: string; fields?: Readonly<Record<string, string>> }> = [];
   /** Tracker writes still to fail, by operation; a test may set more later. */
   const failWrites: NonNullable<Options['failWrites']> = { ...opts.failWrites };
   const maybeFail = (op: keyof NonNullable<Options['failWrites']>) => {
@@ -302,9 +304,11 @@ export async function harness(opts: Options = {}) {
       maybeFail('uploadAttachment');
       return sandboxWriter.uploadAttachment(id, fileName, bytes);
     },
-    setState: async (id: number, state: string) => {
-      if (resolvedStates.has(state)) maybeFail('setState');
-      await sandboxWriter.setState(id, state);
+    setState: async (id: number, state: string, fields?: Readonly<Record<string, string>>) => {
+      setStateAttempts.push({ state, ...(fields ? { fields } : {}) });
+      // `setState` fails a resolved state write, `setStateActive` any other (the Gate 1 one).
+      maybeFail(resolvedStates.has(state) ? 'setState' : 'setStateActive');
+      await sandboxWriter.setState(id, state, fields);
     },
   });
   const mailPaths = localMailboxPaths(path.join(root, 'data'));
@@ -433,5 +437,5 @@ export async function harness(opts: Options = {}) {
   };
   const phases = () => (db.prepare('SELECT phase FROM runs ORDER BY id').all() as Array<{ phase: string }>).map((r) => r.phase);
   const events = () => logger.lines.map((l) => l.event);
-  return { failWrites, outbox, upstream, assignee, identity, host, sleeps, codeHostDeps, mailPaths, clock, finishDateAttempts, writer: sandboxWriter, guard, shutdown, work, smokeDeps, root, cloneDir, workspace, config, db, inbox, store, worker, workflow, logger, notes, runs, count, faults, app, artifactsRoot, reply, drain, approve, phases, events };
+  return { failWrites, outbox, upstream, assignee, identity, host, sleeps, codeHostDeps, mailPaths, clock, finishDateAttempts, setStateAttempts, writer: sandboxWriter, guard, shutdown, work, smokeDeps, root, cloneDir, workspace, config, db, inbox, store, worker, workflow, logger, notes, runs, count, faults, app, artifactsRoot, reply, drain, approve, phases, events };
 }

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildAssignedWiql } from '../src/adapters/azure-devops/wiql.js';
 import { ConfigError, parseConfig } from '../src/config/load.js';
 import { AssignmentPoller } from '../src/core/poller.js';
-import { isIncludedType, statesFor } from '../src/core/workItemTypes.js';
+import { fieldsFor, isIncludedType, stateFieldsFor, statesFor } from '../src/core/workItemTypes.js';
 import { openDatabase } from '../src/storage/db.js';
 import { Inbox } from '../src/storage/inbox.js';
 import { silentLogger, validRawConfig, workItem } from './helpers/fixtures.js';
@@ -76,6 +76,65 @@ describe('work item types and state roles: config', () => {
     expect(problemsOf(withWorkItems({ types: { Bug: { states: BUG, colour: 'red' } } }))).toMatch(/workItems\.types\.Bug/);
     expect(problemsOf(withWorkItems({ types: { ' Bug': { states: BUG } } }))).toMatch(/workItems\.types/);
     expect(problemsOf(withWorkItems({ includeTypes: [] }))).toMatch(/workItems\.includeTypes/);
+  });
+});
+
+describe('state fields: config', () => {
+  const DUE = 'Microsoft.VSTS.Scheduling.DueDate';
+
+  it('optional: an existing config parses unchanged; a type and the default level both accept them', () => {
+    const without = validRawConfig();
+    delete (without.workItems as { stateFields?: unknown }).stateFields;
+    expect(parseConfig(without).workItems.stateFields).toBeUndefined();
+    const cfg = parseConfig(
+      withWorkItems({ stateFields: { active: { 'Custom.Approved': '{approvalDate}' } }, types: { Bug: { states: BUG, stateFields: { resolved: { [DUE]: '{mergeDate}' } } } } }),
+    ).workItems;
+    expect(cfg.types.Bug!.stateFields).toEqual({ resolved: { [DUE]: '{mergeDate}' } });
+    expect(cfg.stateFields).toEqual({ active: { 'Custom.Approved': '{approvalDate}' } });
+  });
+
+  it('refuses an unknown token, a literal value, and a token of another role', () => {
+    expect(problemsOf(withWorkItems({ stateFields: { resolved: { [DUE]: '{now}' } } }))).toMatch(/workItems\.stateFields\.resolved\.Microsoft\.VSTS\.Scheduling\.DueDate.*\{mergeDate\}/);
+    expect(problemsOf(withWorkItems({ stateFields: { resolved: { [DUE]: '2026-01-05' } } }))).toMatch(/literal values are not accepted/);
+    expect(problemsOf(withWorkItems({ types: { Bug: { stateFields: { active: { [DUE]: '{mergeDate}' } } } } }))).toMatch(/workItems\.types\.Bug\.stateFields\.active.*\{approvalDate\}/);
+    expect(problemsOf(withWorkItems({ stateFields: { resolved: { [DUE]: '{approvalDate}' } } }))).toMatch(/\{mergeDate\}/);
+  });
+
+  it('refuses the new role, unknown keys, bad or case-duplicate field names, the state field itself and too many fields', () => {
+    expect(problemsOf(withWorkItems({ stateFields: { new: { [DUE]: '{mergeDate}' } } }))).toMatch(/workItems\.stateFields/);
+    expect(problemsOf(withWorkItems({ stateFields: { resolved: { 'Due Date': '{mergeDate}' } } }))).toMatch(/field reference name/);
+    expect(problemsOf(withWorkItems({ stateFields: { resolved: { '/fields/x.y': '{mergeDate}' } } }))).toMatch(/field reference name/);
+    expect(problemsOf(withWorkItems({ stateFields: { resolved: { [DUE]: '{mergeDate}', [DUE.toLowerCase()]: '{mergeDate}' } } }))).toMatch(/case-insensitive/);
+    expect(problemsOf(withWorkItems({ stateFields: { resolved: { 'system.state': '{mergeDate}' } } }))).toMatch(/set by the role itself/);
+    expect(problemsOf(withWorkItems({ stateFields: { resolved: { [`A.${'x'.repeat(127)}`]: '{mergeDate}' } } }))).toMatch(/at most 128/);
+    const many = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`Custom.F${i}`, '{mergeDate}']));
+    expect(problemsOf(withWorkItems({ stateFields: { resolved: many } }))).toMatch(/at most 20 fields/);
+  });
+
+  it('case-only duplicate types are still refused with state fields', () => {
+    const f = { resolved: { [DUE]: '{mergeDate}' } };
+    expect(problemsOf(withWorkItems({ types: { Bug: { stateFields: f }, BUG: { stateFields: f } } }))).toMatch(/workItems\.types.*case-insensitive/);
+  });
+});
+
+describe('state fields: resolution', () => {
+  const cfg = parseConfig(
+    withWorkItems({
+      stateFields: { resolved: { 'Custom.Closed': '{mergeDate}', 'Custom.Shared': '{mergeDate}' }, active: { 'Custom.Started': '{approvalDate}' } },
+      types: { Bug: { states: BUG, stateFields: { resolved: { 'Microsoft.VSTS.Scheduling.DueDate': '{mergeDate}', 'custom.shared': '{mergeDate}' } } }, Task: {} },
+    }),
+  ).workItems;
+
+  it('the fields of a type merge over the defaults, field by field (names and types case-insensitive); other types get the defaults', () => {
+    expect(fieldsFor(cfg, 'bug', 'resolved', { '{mergeDate}': 'M' })).toEqual({ 'Custom.Closed': 'M', 'custom.shared': 'M', 'Microsoft.VSTS.Scheduling.DueDate': 'M' });
+    expect(fieldsFor(cfg, 'Task', 'resolved', { '{mergeDate}': 'M' })).toEqual({ 'Custom.Closed': 'M', 'Custom.Shared': 'M' });
+    expect(fieldsFor(cfg, 'Bug', 'active', { '{approvalDate}': 'A' })).toEqual({ 'Custom.Started': 'A' });
+    expect(stateFieldsFor(cfg, 'Epic', 'resolved').map((f) => f.token)).toEqual(['{mergeDate}', '{mergeDate}']);
+  });
+
+  it('nothing configured: no fields; a token without a value throws', () => {
+    expect(fieldsFor(parseConfig(validRawConfig()).workItems, 'Bug', 'resolved', {})).toEqual({});
+    expect(() => fieldsFor(cfg, 'Bug', 'resolved', {})).toThrow(/No value for \{mergeDate\}/);
   });
 });
 

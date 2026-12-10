@@ -124,12 +124,65 @@ const workItemStates = z.object({
 });
 export type WorkItemStates = z.infer<typeof workItemStates>;
 
+const fieldRef = z.string().regex(/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/, 'expected a field reference name');
+
+/** The state roles the agent writes; `new` is only read. */
+export const WRITTEN_STATE_ROLES = ['active', 'resolved'] as const;
+export type WrittenStateRole = (typeof WRITTEN_STATE_ROLES)[number];
+
+/**
+ * The value tokens a state field may hold, each known only at its role's
+ * write: `{approvalDate}` (the Gate 1 approval time, the Start Date) with
+ * `active`, `{mergeDate}` (when the pull request was merged) with `resolved`.
+ * Both are ISO 8601 UTC, written like the Start and Finish Dates. Tokens only,
+ * no literal values.
+ */
+export const STATE_FIELD_TOKENS = { active: ['{approvalDate}'], resolved: ['{mergeDate}'] } as const satisfies Record<WrittenStateRole, readonly string[]>;
+export type StateFieldToken = (typeof STATE_FIELD_TOKENS)[WrittenStateRole][number];
+
+/** At most this many fields per role. */
+const MAX_STATE_FIELDS = 20;
+
+/** The fields of one role: field reference name → value token. */
+const roleFields = (role: WrittenStateRole) =>
+  z
+    .record(z.string(), z.string())
+    .superRefine((fields, ctx) => {
+      const names = Object.keys(fields);
+      if (names.length > MAX_STATE_FIELDS) ctx.addIssue({ code: 'custom', path: [], message: `at most ${MAX_STATE_FIELDS} fields` });
+      const allowed: readonly string[] = STATE_FIELD_TOKENS[role];
+      const seen = new Map<string, string>();
+      for (const name of names) {
+        if (name.length > 128 || !fieldRef.safeParse(name).success) {
+          ctx.addIssue({ code: 'custom', path: [name], message: 'expected a field reference name of at most 128 characters' });
+        }
+        if (name.toLowerCase() === 'system.state') ctx.addIssue({ code: 'custom', path: [name], message: 'the state is set by the role itself' });
+        const other = seen.get(name.toLowerCase());
+        if (other !== undefined) ctx.addIssue({ code: 'custom', path: [name], message: `duplicates "${other}": field names are case-insensitive` });
+        seen.set(name.toLowerCase(), name);
+        if (!allowed.includes(fields[name]!)) {
+          ctx.addIssue({ code: 'custom', path: [name], message: `expected ${allowed.join(' or ')} (the value tokens of the ${role} role; literal values are not accepted)` });
+        }
+      }
+    })
+    .optional();
+
+/**
+ * Fields written in the same tracker update as a role's state change, for
+ * workflow rules that require them on that transition. Per role; the value is
+ * a token resolved at the write.
+ */
+const stateFields = z.object({ active: roleFields('active'), resolved: roleFields('resolved') }).strict().optional();
+export type StateFields = z.infer<typeof stateFields>;
+
 /**
  * Per work-item type settings, for types with their own workflow. Keys are
- * type names; a type without an entry (or without `states`) uses `workItems.states`.
+ * type names; a type without an entry (or without `states`) uses
+ * `workItems.states`. Its `stateFields` are merged over `workItems.stateFields`,
+ * field by field.
  */
 const workItemTypes = z
-  .record(z.string(), z.object({ states: workItemStates.optional() }).strict())
+  .record(z.string(), z.object({ states: workItemStates.optional(), stateFields }).strict())
   .default({})
   .superRefine((types, ctx) => {
     const names = Object.keys(types);
@@ -148,8 +201,6 @@ const includeTypes = z
   .max(MAX_WORK_ITEM_NAMES)
   .optional()
   .superRefine((names, ctx) => names && noCaseDuplicates(names, ctx, (_, i) => [i]));
-
-const fieldRef = z.string().regex(/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/, 'expected a field reference name');
 
 /**
  * "<owner>/<name>" of a GitHub repository. Single source: the status
@@ -519,6 +570,7 @@ export const configSchema = z
       project: z.string().min(1),
       query: z.enum(WORK_ITEM_QUERIES),
       states: workItemStates,
+      stateFields,
       types: workItemTypes,
       includeTypes,
       fields: z.object({

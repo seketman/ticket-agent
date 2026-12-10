@@ -25,8 +25,8 @@ export class SandboxWorkItemWriter implements WorkItemWriter {
     private readonly now: () => Date = () => new Date(),
   ) {}
 
-  async setState(id: number, state: string): Promise<void> {
-    this.record(id, 'setState', { state });
+  async setState(id: number, state: string, fields: Readonly<Record<string, string>> = {}): Promise<void> {
+    this.record(id, 'setState', Object.keys(fields).length ? { state, fields: { ...fields } } : { state });
   }
 
   async writeEstimate(id: number, hours: number, startDate: string): Promise<void> {

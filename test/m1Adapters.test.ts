@@ -90,6 +90,18 @@ describe('Azure DevOps live writer', () => {
     expect(JSON.parse(String(calls[2]!.init.body))).toEqual([{ op: 'add', path: `/fields/${cfg.fields.finishDate}`, value: 'F' }]);
     await expect(writer.setState(0, 'x')).rejects.toThrow(/Invalid work item id/);
   });
+
+  it('a state with fields is ONE patch: the state and every field, since the tracker checks its rules on that update', async () => {
+    const { http, cfg, calls } = devops(() => json({ id: 7 }));
+    await new AzureDevOpsWorkItemWriter(http, cfg).setState(7, 'Done', { 'Custom.Due': '2026-01-05T10:00:00.000Z', 'Custom.Other': 'x' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.init.method).toBe('PATCH');
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual([
+      { op: 'add', path: '/fields/System.State', value: 'Done' },
+      { op: 'add', path: '/fields/Custom.Due', value: '2026-01-05T10:00:00.000Z' },
+      { op: 'add', path: '/fields/Custom.Other', value: 'x' },
+    ]);
+  });
 });
 
 describe('Azure DevOps live writer: acceptance test evidence', () => {
@@ -155,13 +167,15 @@ describe('sandbox writer', () => {
     await writer.writeEstimate(5, 3, 'S');
     await writer.writeFinishDate(5, 'F');
     await writer.addComment(5, 'secret-ish text');
+    await writer.setState(5, 'Done', { 'Custom.Due': 'D' });
     expect(writer.list('5').map((w) => [w.operation, w.payload])).toEqual([
       ['setState', { state: 'Active' }],
       ['writeEstimate', { hours: 3, startDate: 'S' }],
       ['writeFinishDate', { finishDate: 'F' }],
       ['addComment', { markdown: 'secret-ish text' }],
+      ['setState', { state: 'Done', fields: { 'Custom.Due': 'D' } }],
     ]);
-    expect(logger.lines.filter((l) => l.event === 'sandbox.write')).toHaveLength(4);
+    expect(logger.lines.filter((l) => l.event === 'sandbox.write')).toHaveLength(5);
     expect(JSON.stringify(logger.lines)).not.toContain('secret-ish text');
     db.close();
   });

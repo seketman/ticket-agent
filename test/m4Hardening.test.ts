@@ -509,6 +509,21 @@ describe('M4 hardening: open item 37, sandbox progress at a live startup', () =>
     expect(h.writer.list('272').filter((w) => w.operation === 'setState').map((w) => w.payload)).toEqual([{ state: 'Approved' }, { state: 'Approved' }]);
   });
 
+  it('RETRY redoes the Gate 1 state write with its state fields, valued from the stored Start Date', async () => {
+    const h = await atGate2(275, { clockStepMs: 1000, raw: (r) => (r.workItems.stateFields = { active: { 'Custom.Approved': '{approvalDate}' } }) });
+    const start = h.store.approvalStart('275')!;
+    goLive(h);
+    expect(await h.workflow.blockSandboxCarryover()).toBe(1);
+    h.reply(275, 'RETRY', 'block');
+    await h.drain();
+    expect(h.store.get('275')!.state).toBe('AWAITING_MERGE');
+    // The sandbox Gate 1 write, then the one redone for real: both carry the original Start Date, not the RETRY time.
+    expect(h.writer.list('275').filter((w) => w.operation === 'setState').map((w) => w.payload)).toEqual([
+      { state: 'Active', fields: { 'Custom.Approved': start } },
+      { state: 'Active', fields: { 'Custom.Approved': start } },
+    ]);
+  });
+
   it('a ticket blocked in MERGING after a sandbox merge is redone the same way', async () => {
     const h = await atGate2(271, { failWrites: { logCompletedWork: 10 } });
     h.reply(271, 'APPROVE', 'merge');
