@@ -11,8 +11,16 @@ import { safeGit } from './agentClone.js';
 const GIT_TIMEOUT_MS = 2 * MINUTE_MS;
 const WORKTREE_ADD_TIMEOUT_MS = 10 * MINUTE_MS;
 
-/** The scratch worktrees' name prefix: ticket folders never start with "." (see TicketWorktrees.dirFor). */
-export const BASELINE_PREFIX = '.baseline-';
+/**
+ * The scratch worktrees' name prefix. Ticket folders only hold `[0-9A-Za-z_-]`
+ * (see TicketWorktrees.dirFor), so a name starting with "~" is never a
+ * ticket's. Not ".": on Windows, Jest (react-scripts) finds no test at all
+ * under a folder whose name starts with a dot, so the base run wrote no results.
+ */
+export const BASELINE_PREFIX = '~baseline-';
+
+/** The prefix before 2026-12-11: leftovers with it are still swept. */
+const LEGACY_PREFIX = '.baseline-';
 
 /** Local config keys that would run a program during a checkout or hide one (`git config --local --list` does not follow includes, so any include is refused too): the base worktree is refused while any is set. */
 const RISKY_CONFIG = /^(filter\.|include\.|includeif\.|core\.hookspath=|core\.fsmonitor=|core\.attributesfile=)/i;
@@ -20,7 +28,7 @@ const RISKY_CONFIG = /^(filter\.|include\.|includeif\.|core\.hookspath=|core\.fs
 export interface BaselineWorktreeOptions {
   /** The agent's own clone. */
   cloneDir: string;
-  /** The ticket worktrees directory; each scratch worktree is a fresh `.baseline-<random>` folder in it. */
+  /** The ticket worktrees directory; each scratch worktree is a fresh `~baseline-<random>` folder in it. */
   worktreesDir: string;
   /** The agent's workspace (for `safeGit`). */
   workspaceRoot: string;
@@ -88,7 +96,7 @@ export class BaselineWorktree {
   private async sweep(): Promise<void> {
     let names: string[] = [];
     try {
-      names = existsSync(this.opts.worktreesDir) ? readdirSync(this.opts.worktreesDir).filter((n) => n.startsWith(BASELINE_PREFIX)) : [];
+      names = existsSync(this.opts.worktreesDir) ? readdirSync(this.opts.worktreesDir).filter((n) => n.startsWith(BASELINE_PREFIX) || n.startsWith(LEGACY_PREFIX)) : [];
     } catch (err) {
       this.logger.warn('tests.baseline-sweep-failed', { error: excerpt(err instanceof Error ? err.message : String(err), 300) });
     }

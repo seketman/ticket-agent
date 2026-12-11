@@ -390,7 +390,7 @@ export function buildWorker({
   const worktrees = ticketWorktrees(config, paths, baseRun, logger);
   // Layer 2 of the push block: model runs and the tests they wrote get no credentials and no credential helper.
   const modelEnv = modelEnvironment(childEnv(secretRefs(config)));
-  // Issue #2: scratch worktrees where test commands with results run on the base commit (".baseline-*" is no ticket's
+  // Issue #2: scratch worktrees where test commands with results run on the base commit ("~baseline-*" is no ticket's
   // folder name), git without credentials or system attributes; their results are kept in the state database.
   const baselineGitEnv = { ...modelEnv, GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1' };
   const baselineWorktree = new BaselineWorktree(

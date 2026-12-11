@@ -374,7 +374,7 @@ describe('baseline worktree (issue #2)', () => {
     const before = await s.wt.snapshot();
     const bw = new BaselineWorktree(runProcess, { cloneDir: s.cloneDir, worktreesDir, workspaceRoot: s.workspace }, s.logger);
     const dir = await bw.add(s.base);
-    expect(path.basename(dir)).toMatch(/^\.baseline-[0-9a-f]{8}$/);
+    expect(path.basename(dir)).toMatch(/^~baseline-[0-9a-f]{8}$/);
     expect(path.dirname(dir)).toBe(worktreesDir);
     expect(git(dir, 'rev-parse', 'HEAD')).toBe(s.base);
     expect(git(dir, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('HEAD');
@@ -387,11 +387,37 @@ describe('baseline worktree (issue #2)', () => {
     expect(existsSync(dir)).toBe(false);
     await bw.remove(next);
     expect(existsSync(next)).toBe(false);
-    expect(git(s.cloneDir, 'worktree', 'list')).not.toContain('.baseline-');
+    expect(git(s.cloneDir, 'worktree', 'list')).not.toContain('~baseline-');
     expect((await s.wt.isolation(before, 'reqs/7')).problems).toEqual([]);
     // Never removes anything but its own scratch folders.
     await bw.remove(ticketDir);
     expect(existsSync(ticketDir)).toBe(true);
+  });
+
+  it('sweeps stale scratch folders of both prefixes, registered or not, but never a ticket folder', async () => {
+    const s = await setup();
+    const worktreesDir = path.join(s.workspace, 'worktrees');
+    // dirFor keeps ticket folders out of both prefixes, whatever the ticket id.
+    for (const id of ['~baseline-1', '.baseline-1']) {
+      const name = path.basename(s.wt.dirFor(id));
+      expect(name.startsWith('~baseline-') || name.startsWith('.baseline-')).toBe(false);
+    }
+    const ticketDirs = [await s.wt.ensure('~baseline-7', 'reqs/t7', s.base), await s.wt.ensure('baseline-8', 'reqs/t8', s.base)];
+    // Registered leftovers of each prefix, and unregistered stray folders (git prune alone would not remove these).
+    const registered = [path.join(worktreesDir, '~baseline-0badc0de'), path.join(worktreesDir, '.baseline-0badc0de')];
+    for (const dir of registered) git(s.cloneDir, 'worktree', 'add', '--detach', dir, s.base);
+    const strays = [path.join(worktreesDir, '~baseline-stray'), path.join(worktreesDir, '.baseline-stray')];
+    for (const dir of strays) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, 'x.txt'), 'x');
+    }
+    const bw = new BaselineWorktree(runProcess, { cloneDir: s.cloneDir, worktreesDir, workspaceRoot: s.workspace }, s.logger);
+    const dir = await bw.add(s.base);
+    for (const old of [...registered, ...strays]) expect(existsSync(old)).toBe(false);
+    expect(git(s.cloneDir, 'worktree', 'list')).not.toContain('0badc0de');
+    for (const t of ticketDirs) expect(existsSync(t)).toBe(true);
+    await bw.remove(dir);
+    for (const t of ticketDirs) expect(existsSync(t)).toBe(true);
   });
 
   it('refuses the checkout while the clone has attributes or config that would run programs', async () => {
@@ -404,6 +430,6 @@ describe('baseline worktree (issue #2)', () => {
     mkdirSync(path.join(s.cloneDir, '.git', 'info'), { recursive: true });
     writeFileSync(path.join(s.cloneDir, '.git', 'info', 'attributes'), '* filter=evil\n');
     await expect(bw.add(s.base)).rejects.toThrow(/info\/attributes/);
-    expect(existsSync(worktreesDir) ? readdirSync(worktreesDir).filter((n) => n.startsWith('.baseline-')) : []).toEqual([]);
+    expect(existsSync(worktreesDir) ? readdirSync(worktreesDir).filter((n) => n.startsWith('~baseline-')) : []).toEqual([]);
   });
 });

@@ -82,7 +82,7 @@ describe('test commands', () => {
 describe('test commands with results, judged against the base (issue #2)', () => {
   const CMD = { run: 'fake-test --results-directory {results}', results: { format: 'junit' as const } };
   const HEAD = '/ws/worktrees/7';
-  const BASE_DIR = '/ws/worktrees/.baseline-1';
+  const BASE_DIR = '/ws/worktrees/~baseline-1';
 
   /** A JUnit file with the given failing and passing tests, its counts matching unless `counts` overrides them. */
   const junit = (failed: string[], passed: string[], counts?: string) =>
