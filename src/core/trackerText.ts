@@ -25,6 +25,8 @@ export interface TrackerText {
   verdicts: Record<SmokeRecord['verdict'], string>;
   notVerified: string;
   otherIssues: string;
+  /** v0.22: blocking issues of an unverified result the owner accepted (RETRY unverified). */
+  acceptedBlockingIssues: string;
   screenshots: string;
   otherScreenshots: string;
   screenshot: string;
@@ -51,6 +53,7 @@ const EN: TrackerText = {
   verdicts: { passed: 'passed', failed: 'failed', unverified: 'not verified (accepted by the owner)' },
   notVerified: 'Not verified (check by hand)',
   otherIssues: 'Other issues (not blocking)',
+  acceptedBlockingIssues: 'Blocking issues reported by the acceptance test (accepted by the owner with RETRY unverified)',
   screenshots: 'Screenshots',
   otherScreenshots: 'Other screenshots',
   screenshot: 'Screenshot',
@@ -81,6 +84,7 @@ const ES: TrackerText = {
   verdicts: { passed: 'aprobada', failed: 'fallida', unverified: 'no verificada (aceptada por el responsable)' },
   notVerified: 'No verificados (revisar a mano)',
   otherIssues: 'Otras observaciones (no bloqueantes)',
+  acceptedBlockingIssues: 'Observaciones bloqueantes de la prueba de aceptación (aceptadas por el responsable con RETRY unverified)',
   screenshots: 'Capturas de pantalla',
   otherScreenshots: 'Otras capturas',
   screenshot: 'Captura',

@@ -78,6 +78,8 @@ export function evidenceHtml(input: EvidenceInput): string {
     .join('');
   const unverified = record.criteria.filter((c) => c.status === 'not-verified');
   const issues = record.issues.filter((i) => !i.blocking);
+  // v0.22: an accepted unverified result may carry blocking issues; the ticket keeps a trace of them.
+  const blocking = record.verdict === 'unverified' ? record.issues.filter((i) => i.blocking) : [];
   const img = (s: EvidenceShot) =>
     HTTP_URL.test(s.url)
       ? `<p><img src="${escapeHtml(s.url)}" alt="${e(`${s.criterionId ?? t.screenshot}: ${s.caption}`)}"><br>${e(s.caption)}</p>`
@@ -102,6 +104,7 @@ export function evidenceHtml(input: EvidenceInput): string {
     record.derived ? `<p>${escapeHtml(t.derived)}</p>` : '',
     `<table border="1" cellpadding="4"><tr><th>${escapeHtml(t.columns.id)}</th><th>${escapeHtml(t.columns.criterion)}</th><th>${escapeHtml(t.columns.status)}</th><th>${escapeHtml(t.columns.evidence)}</th></tr>${rows}</table>`,
     unverified.length ? `<h4>${escapeHtml(t.notVerified)}</h4><ul>${unverified.map((c) => `<li>${e(c.id)}: ${e(c.text)} — ${e(c.evidence)}</li>`).join('')}</ul>` : '',
+    blocking.length ? `<h4>${escapeHtml(t.acceptedBlockingIssues)}</h4><ul>${blocking.map((i) => `<li>${e(i.summary)}</li>`).join('')}</ul>` : '',
     issues.length ? `<h4>${escapeHtml(t.otherIssues)}</h4><ul>${issues.map((i) => `<li>${e(i.summary)}</li>`).join('')}</ul>` : '',
     shots.length ? `<h4>${escapeHtml(t.screenshots)}</h4>${placed}${others.length ? `${placed ? `<p><strong>${escapeHtml(t.otherScreenshots)}</strong></p>` : ''}${others.map(img).join('')}` : ''}` : `<p><em>${escapeHtml(t.noScreenshot)}</em></p>`,
     notes.length ? `<ul>${notes.join('')}</ul>` : '',

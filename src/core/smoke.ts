@@ -157,16 +157,35 @@ export type SmokeVerdict = 'passed' | 'failed' | 'unverified' | 'stopped';
 /**
  * The orchestrator's verdict (the model's `passed` is advisory). Passed: not
  * stopped, at least one criterion passed, none failed, no blocking issue and
- * every app process still running. Failed: a failed criterion, a blocking
- * issue, or an app process that exited during the run. Unverified: nothing
- * passed or failed.
+ * every app process still running. Failed: a failed criterion, an app process
+ * that exited during the run, or a blocking issue next to a passed criterion.
+ * Unverified: nothing passed or failed and no app process exited, even with
+ * blocking issues: with no criterion checked, a blocking issue is most often
+ * the run's own limit (e.g. "cannot trigger X in this environment"), which a
+ * fix cannot change; the owner decides (step smoke-unverified).
  */
-export function smokeVerdict(result: SmokeResult, exitedProcesses: number): SmokeVerdict {
+export function smokeVerdict(result: Pick<SmokeResult, 'stopped' | 'criteria' | 'issues'>, exitedProcesses: number): SmokeVerdict {
   if (result.stopped) return 'stopped';
-  const fail = result.criteria.some((c) => c.status === 'fail') || result.issues.some((i) => i.blocking) || exitedProcesses > 0;
-  if (fail) return 'failed';
+  if (result.criteria.some((c) => c.status === 'fail') || exitedProcesses > 0) return 'failed';
   if (!result.criteria.some((c) => c.status === 'pass')) return 'unverified';
+  if (result.issues.some((i) => i.blocking)) return 'failed';
   return 'passed';
+}
+
+/** How the issue added for an app process that exited during the run begins (see the workflow's recordFromRun). */
+export const CRASH_ISSUE_PREFIX = 'The app process "';
+
+/**
+ * The verdict of a stored record under the current rule. A `failed` record
+ * written before the unverified rule (nothing passed or failed, only blocking
+ * issues) reads as `unverified`; any other verdict is kept. App processes that
+ * exited come from `crashedProcesses`, or, in a record written before that
+ * field, from the blocking issues the workflow added for them.
+ */
+export function storedVerdict(record: Pick<SmokeRecord, 'verdict' | 'criteria' | 'issues' | 'crashedProcesses'>): SmokeRecord['verdict'] {
+  if (record.verdict !== 'failed') return record.verdict;
+  const crashed = record.crashedProcesses ?? record.issues.filter((i) => i.blocking && i.summary.startsWith(CRASH_ISSUE_PREFIX)).length;
+  return smokeVerdict({ stopped: null, criteria: record.criteria, issues: record.issues }, crashed) === 'unverified' ? 'unverified' : 'failed';
 }
 
 /**
@@ -184,6 +203,8 @@ export interface SmokeRecord {
   acceptedByOwner?: true;
   criteria: SmokeResult['criteria'];
   issues: SmokeResult['issues'];
+  /** App processes that exited during the run (each also has a blocking issue). Absent in records written before it was kept. */
+  crashedProcesses?: number;
   /** Copied screenshot file names, with criterion and caption. */
   screenshots: Array<{ file: string; criterionId: string | null; caption: string }>;
   /** Screenshots the run listed that were not copied. */

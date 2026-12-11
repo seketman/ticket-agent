@@ -19,6 +19,9 @@ import {
   type SmokeResult,
   smokeResultSchema,
   smokeVerdict,
+  CRASH_ISSUE_PREFIX,
+  type SmokeRecord,
+  storedVerdict,
 } from '../src/core/smoke.js';
 import { dirPatternProblem, segmentMatcher } from '../src/core/pathUtil.js';
 import { workItem } from './helpers/fixtures.js';
@@ -62,6 +65,17 @@ describe('smoke verdict (deterministic; the model\'s passed is advisory)', () =>
     expect(smokeVerdict(result({ stopped: 'browser-unavailable' }), 1)).toBe('stopped');
   });
 
+  it('is unverified when nothing passed or failed even with a blocking issue (an environment limit), but failed when an app process exited', () => {
+    const notVerified = [1, 2, 3].map((i) => ({ id: `T${i}`, text: 'x', status: 'not-verified' as const, evidence: 'cannot trigger the report here' }));
+    const envIssue = [{ summary: 'Cannot trigger the report generation in this environment', blocking: true, criterionId: null }];
+    expect(smokeVerdict(result({ passed: false, criteria: notVerified, issues: envIssue }), 0)).toBe('unverified');
+    expect(smokeVerdict(result({ passed: false, criteria: [], issues: envIssue }), 0)).toBe('unverified');
+    expect(smokeVerdict(result({ passed: false, criteria: notVerified, issues: envIssue }), 1)).toBe('failed');
+    expect(smokeVerdict(result({ passed: false, criteria: notVerified }), 1)).toBe('failed');
+    // A blocking issue next to a passed criterion still fails; so does any failed criterion.
+    expect(smokeVerdict(result({ criteria: [...result().criteria, ...notVerified], issues: envIssue }), 0)).toBe('failed');
+    expect(smokeVerdict(result({ criteria: [...notVerified, { id: 'T4', text: 'x', status: 'fail', evidence: 'no rows' }], issues: envIssue }), 0)).toBe('failed');
+  });
   it('bounds the model\'s text (length, control characters, secrets) and its lists before anything shows it', () => {
     const long = 'x'.repeat(SMOKE_TEXT_MAX_CHARS + 100);
     const many = Array.from({ length: SMOKE_LIST_MAX + 5 }, (_, i) => ({ id: `T${i}`, text: long, status: 'pass' as const, evidence: `seen \u001b[31m https://user:pw@host/x` }));
@@ -359,5 +373,38 @@ describe('screenshot copying (paths are untrusted)', () => {
     expect(imageType(GIF)).toBe('gif');
     expect(imageType(Buffer.from('<svg'))).toBeNull();
     expect(imageType(Buffer.alloc(0))).toBeNull();
+  });
+});
+
+describe('stored smoke verdict (records written before the unverified rule)', () => {
+  const record = (over: Partial<SmokeRecord> = {}): SmokeRecord => ({
+    head: 'a'.repeat(40),
+    n: 1,
+    verdict: 'failed',
+    criteria: [{ id: 'T1', text: 'x', status: 'not-verified', evidence: 'cannot trigger it here' }],
+    issues: [{ summary: 'Cannot trigger the report generation in this environment', blocking: true, criterionId: null }],
+    screenshots: [],
+    screenshotsSkipped: 0,
+    derived: false,
+    artifactsDir: '/artifacts/1/smoke-1',
+    ...over,
+  });
+  const crash = { summary: `${CRASH_ISSUE_PREFIX}api" exited (code 1) during the acceptance test: boom`, blocking: true, criterionId: null };
+
+  it('reads a failed record with only not-verified criteria and blocking issues as unverified', () => {
+    expect(storedVerdict(record())).toBe('unverified');
+    expect(storedVerdict(record({ crashedProcesses: 0 }))).toBe('unverified');
+  });
+
+  it('keeps failed when an app process exited (the count, or the crash issue in an older record), a criterion failed, or one passed next to a blocking issue', () => {
+    expect(storedVerdict(record({ crashedProcesses: 1 }))).toBe('failed');
+    expect(storedVerdict(record({ issues: [...record().issues, crash] }))).toBe('failed');
+    expect(storedVerdict(record({ criteria: [{ id: 'T1', text: 'x', status: 'fail', evidence: 'no rows' }] }))).toBe('failed');
+    expect(storedVerdict(record({ criteria: [{ id: 'T1', text: 'x', status: 'pass', evidence: 'ok' }] }))).toBe('failed');
+  });
+
+  it('keeps any other verdict as stored', () => {
+    expect(storedVerdict(record({ verdict: 'passed' }))).toBe('passed');
+    expect(storedVerdict(record({ verdict: 'unverified', acceptedByOwner: true }))).toBe('unverified');
   });
 });

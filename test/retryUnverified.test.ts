@@ -57,6 +57,7 @@ describe('RETRY unverified: the owner accepts an acceptance test that verified n
     expect(gate2).toContain('«RETRY unverified»');
     expect(gate2).toContain('<h4>Check by hand</h4><p>Not verified in the browser:</p><ul><li>T1: Stores the record through the API');
     expect(gate2).not.toContain('): passed</h4>');
+    expect(gate2).not.toContain('Blocking issues reported');
 
     // The merge still needs APPROVE; the evidence comment carries the accepted verdict.
     h.reply(120, 'APPROVE', 'merge');
@@ -130,6 +131,65 @@ describe('RETRY unverified: the owner accepts an acceptance test that verified n
     expect(t.work.smokeUnverified).toBeUndefined();
     expect(t.work.smoke).toMatchObject({ verdict: 'passed', n: 2 });
     expect(t.work.smoke!.acceptedByOwner).toBeUndefined();
+  });
+
+  it('a blocking environment issue with nothing verified blocks with smoke-unverified, not a fix', async () => {
+    const run: SmokeResult = { ...unverifiedRun(), issues: [{ summary: 'Cannot trigger the report generation in this environment', blocking: true, criterionId: null }] };
+    const h = await harness({ smokes: [run] });
+    await h.approve(126);
+    const t = h.store.get('126')!;
+    expect(t).toMatchObject({ state: 'BLOCKED', failedStep: 'smoke-unverified', previousState: 'SMOKE_TESTING', fixCycles: 0 });
+    expect(t.work.smokeUnverified).toMatchObject({ verdict: 'unverified', crashedProcesses: 0 });
+    expect(blockMail(h, '126').body).toContain('Cannot trigger the report generation in this environment');
+    expect(h.count.fix).toBe(0);
+  });
+
+  it('recovers a ticket sent to a fix by a stored failed record that verified nothing: back to the acceptance test, smoke-unverified block, RETRY unverified accepted', async () => {
+    const h = await harness({ codeHost: true, smokes: [unverifiedRun()] });
+    await h.approve(127);
+    // The state a build before the unverified rule left: the record stored as failed (one blocking environment
+    // issue, no crashedProcesses field), the ticket in FIXING with a pending smoke fix event.
+    const blocked = h.store.get('127')!;
+    const legacy = { ...blocked.work.smokeUnverified!, verdict: 'failed' as const, issues: [{ summary: 'Cannot trigger the report generation in this environment', blocking: true, criterionId: null }] };
+    delete (legacy as { crashedProcesses?: number }).crashedProcesses;
+    h.store.consumeGate(h.store.openGateForTicket('127', 'block')!.nonce, { kind: 'retry' });
+    h.store.unblock('127');
+    h.store.setState('127', 'FIXING', 'SMOKE_TESTING');
+    h.store.addFixCycle('127');
+    h.store.saveWork('127', { ...h.store.get('127')!.work, smoke: legacy, smokeUnverified: undefined, fixSource: 'smoke', smokeFixCycle: 1 });
+    h.inbox.recordPhase('127', { ticketId: '127', phase: 'fix' });
+
+    await h.drain();
+    let t = h.store.get('127')!;
+    expect(t).toMatchObject({ state: 'BLOCKED', failedStep: 'smoke-unverified', previousState: 'SMOKE_TESTING', fixCycles: 1 });
+    // Settled: another drain changes nothing.
+    await h.drain();
+    expect(h.store.get('127')!).toEqual(t);
+    expect(h.count.fix).toBe(0);
+    expect(h.count.smoke).toBe(1);
+    expect(t.work.smoke).toBeUndefined();
+    expect(t.work.smokeUnverified).toMatchObject({ verdict: 'unverified', n: 1, head: headOf(h, '127') });
+    expect(t.work.fixSource).toBeUndefined();
+    expect(h.events()).toEqual(expect.arrayContaining(['fix.smoke-unverified', 'smoke.reused', 'smoke.reclassified']));
+    expect(blockMail(h, '127').body).toContain('«RETRY unverified»');
+
+    h.reply(127, 'RETRY unverified', 'block');
+    await h.drain();
+    t = h.store.get('127')!;
+    expect(t.state).toBe('AWAITING_MERGE');
+    expect(t.work.smoke).toMatchObject({ verdict: 'unverified', acceptedByOwner: true, n: 1 });
+    expect(h.count).toMatchObject({ smoke: 1, fix: 0 });
+    expect(h.events()).toContain('smoke.unverified-accepted');
+    // Gate 2 keeps the blocking issue the owner accepted, under its own heading.
+    const gate2 = h.outbox().find((m) => m.subject.includes('Ready to merge'))!.body;
+    expect(gate2).toContain(
+      '<h4>Blocking issues reported by the acceptance test (accepted by the owner with «RETRY unverified»)</h4><ul><li>Cannot trigger the report generation in this environment</li></ul>',
+    );
+    // So does the evidence comment on the ticket after the merge.
+    h.reply(127, 'APPROVE', 'merge');
+    await h.drain();
+    const html = (h.writer.list('127').find((w) => w.operation === 'addHtmlComment')!.payload as { html: string }).html;
+    expect(html).toContain('<h4>Blocking issues reported by the acceptance test (accepted by the owner with RETRY unverified)</h4><ul><li>Cannot trigger the report generation in this environment</li></ul>');
   });
 
   it('a new branch HEAD (RETRY base merging a newer base) clears the stored unverified result', async () => {

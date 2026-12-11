@@ -180,6 +180,8 @@ function workSummarySections(input: WorkSummaryInput): string[] {
   const accepted = smoke.verdict === 'unverified' && smoke.acceptedByOwner === true;
   const unverified = accepted ? smoke.criteria : smoke.criteria.filter((c) => c.status === 'not-verified');
   const issues = smoke.issues.filter((i) => !i.blocking);
+  // v0.22: an accepted unverified result may carry blocking issues (often the run's own limit); shown so the approver sees them.
+  const blocking = accepted ? smoke.issues.filter((i) => i.blocking) : [];
   const shotsDir = smoke.artifactsDir.replace(/\\/g, '/');
   const shots = smoke.screenshots.length
     ? `<ul>${smoke.screenshots
@@ -196,6 +198,7 @@ function workSummarySections(input: WorkSummaryInput): string[] {
     `<table border="1" cellpadding="4"><tr><th>Id</th><th>Criterion</th><th>Status</th><th>Evidence</th></tr>${rows}</table>`,
     accepted && !unverified.length ? '<h4>Check by hand</h4><p>The acceptance test returned no criteria: check the ticket\'s acceptance criteria by hand.</p>' : '',
     unverified.length ? `<h4>Check by hand</h4><p>Not verified in the browser:</p><ul>${unverified.map((c) => `<li>${e(c.id)}: ${e(c.text)} — ${e(c.evidence)}</li>`).join('')}</ul>` : '',
+    blocking.length ? `<h4>Blocking issues reported by the acceptance test (accepted by the owner with «RETRY ${RETRY_UNVERIFIED_WORD}»)</h4><ul>${blocking.map((i) => `<li>${e(i.summary)}</li>`).join('')}</ul>` : '',
     issues.length ? `<h4>Other issues (not blocking)</h4><ul>${issues.map((i) => `<li>${e(i.summary)}</li>`).join('')}</ul>` : '',
     `<h4>Screenshots</h4>${shots}${input.screenshotsSkipped ? `<p>${input.screenshotsSkipped} listed screenshot(s) were not kept (see screenshots.json).</p>` : ''}`,
     `<p>Artifacts: <code>${e(smoke.artifactsDir)}</code></p>`,

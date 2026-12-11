@@ -295,6 +295,30 @@ describe('evidence comment language (language.work)', () => {
     expect(es).toContain('<h4>No verificados (revisar a mano)</h4>');
   });
 
+  it('an accepted unverified result lists its blocking issues under their own heading (bounded, escaped); a passed one does not', () => {
+    const accepted = record({
+      verdict: 'unverified',
+      acceptedByOwner: true,
+      criteria: [{ id: 'T1', text: 'Generates the report', status: 'not-verified', evidence: 'cannot trigger it here' }],
+      issues: [
+        { summary: 'Cannot trigger the report <b>generation</b> in this environment', blocking: true, criterionId: null },
+        { summary: 'Minor typo', blocking: false, criterionId: null },
+      ],
+    });
+    const args = { record: accepted, head: 'f'.repeat(40), pr, shots: [] };
+    const en = evidenceHtml(args);
+    expect(en).toContain(
+      '<h4>Blocking issues reported by the acceptance test (accepted by the owner with RETRY unverified)</h4><ul><li>Cannot trigger the report &lt;b&gt;generation&lt;/b&gt; in this environment</li></ul>',
+    );
+    expect(en).toContain('<h4>Other issues (not blocking)</h4><ul><li>Minor typo</li></ul>');
+    expect(evidenceHtml({ ...args, language: 'es' })).toContain('<h4>Observaciones bloqueantes de la prueba de aceptación (aceptadas por el responsable con RETRY unverified)</h4>');
+    const long = evidenceHtml({ ...args, record: { ...accepted, issues: [{ summary: 'x'.repeat(2000), blocking: true, criterionId: null }] } });
+    expect(long).toContain(`<li>${'x'.repeat(500)}…</li>`);
+    const passedHtml = evidenceHtml({ record: record(), head: 'f'.repeat(40), pr, shots: [] });
+    expect(passedHtml).not.toContain('Blocking issues reported');
+    expect(passedHtml).not.toContain('Blocking one');
+  });
+
   it('postEvidenceComment writes the attachment relation comment and the comment in the board language', async () => {
     const dir = artifacts({ 'shot-01.png': PNG, 'shot-02.png': PNG });
     const rec = record({ artifactsDir: dir, screenshots: [{ file: 'shot-01.png', criterionId: 'T1', caption: 'filtrado' }, { file: 'shot-02.png', criterionId: null, caption: 'general' }] });

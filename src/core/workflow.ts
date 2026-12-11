@@ -25,6 +25,7 @@ import {
   boundText,
   copyScreenshots,
   type CopiedScreenshots,
+  CRASH_ISSUE_PREFIX,
   CRASH_OUTPUT_CHARS,
   describeStop,
   smokeAccepted,
@@ -34,6 +35,7 @@ import {
   smokeRequest,
   smokeResultSchema,
   smokeVerdict,
+  storedVerdict,
   writeSmokeArtifacts,
 } from './smoke.js';
 import { safeId } from './pathUtil.js';
@@ -1045,6 +1047,7 @@ export class TicketWorkflow {
     if (state.fixSource === 'smoke' && !smoke) throw new PhaseError('No stored acceptance test result to fix.', 'fix');
     const owner = state.fixSource === 'owner' ? state.ownerChange : undefined;
     if (state.fixSource === 'owner' && !owner) throw new PhaseError('No stored change request to apply.', 'fix');
+    if (smoke && !state.fixedHead && storedVerdict(smoke) === 'unverified') return this.unverifiedBackToSmoke(ticket, smoke);
     if (!state.fixedHead) {
       // Where this fix starts, recorded once: a replay of an interrupted fix compares against the same commit.
       const fixFrom = state.fixFrom ?? (await this.gitStep(() => work.worktrees.head(at.dir), 'fix'));
@@ -1087,6 +1090,24 @@ export class TicketWorkflow {
       this.enqueuePhase(ticket.id, 'review');
     });
     logger.info('ticket.fixed', { ticketId: ticket.id, round: ticket.reviewRounds, head: state.fixedHead });
+  }
+
+  /**
+   * A smoke fix whose stored result reads as unverified under the current rule
+   * (a failed record from before it: nothing passed or failed, only blocking
+   * issues): there is nothing for a fix to change. Back to SMOKE_TESTING with
+   * the smoke phase enqueued, in one transaction; the smoke phase reuses the
+   * record on the same HEAD and blocks with step smoke-unverified, so the owner
+   * can reply RETRY unverified. The fix cycle counted for it stays counted.
+   */
+  private unverifiedBackToSmoke(ticket: TicketRow, record: SmokeRecord): void {
+    const { store, logger } = this.deps;
+    transaction(this.deps.db, () => {
+      mustHold(store.setState(ticket.id, 'SMOKE_TESTING', 'FIXING'), 'Fix');
+      store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, fixSource: undefined, smokeFixCycle: undefined, fixFrom: undefined, fixedHead: undefined });
+      this.enqueuePhase(ticket.id, 'smoke');
+    });
+    logger.info('fix.smoke-unverified', { ticketId: ticket.id, head: record.head, n: record.n });
   }
 
   // ------------------------------------------------------------- smoke (M3)
@@ -1162,8 +1183,14 @@ export class TicketWorkflow {
       return;
     }
     let record = state.smoke?.head === head ? state.smoke : undefined;
-    if (record) logger.info('smoke.reused', { ticketId: ticket.id, head, n: record.n, verdict: record.verdict, ...(record.acceptedByOwner ? { acceptedByOwner: true } : {}) });
-    else record = await this.runSmoke(ticket, detail, work, deps, at, head, review);
+    if (record) {
+      logger.info('smoke.reused', { ticketId: ticket.id, head, n: record.n, verdict: record.verdict, ...(record.acceptedByOwner ? { acceptedByOwner: true } : {}) });
+      if (storedVerdict(record) === 'unverified' && !smokeAccepted(record)) {
+        // A failed record from before the unverified rule: blocks as a fresh unverified run would.
+        logger.info('smoke.reclassified', { ticketId: ticket.id, head, n: record.n, from: record.verdict, to: 'unverified' });
+        this.blockUnverified(ticket, record);
+      }
+    } else record = await this.runSmoke(ticket, detail, work, deps, at, head, review);
     if (smokeAccepted(record)) return this.smokePassed(ticket, record);
     const fresh = store.get(ticket.id)!;
     if (fresh.state !== 'SMOKE_TESTING') return;
@@ -1374,7 +1401,7 @@ export class TicketWorkflow {
     for (const c of shots.copied) logger.info('smoke.screenshot-copied', { ticketId: ticket.id, file: c.file });
     for (const k of shots.skipped) logger.warn('smoke.screenshot-skipped', { ticketId: ticket.id, reason: k.reason });
     const crashed = exited.map((e) => ({
-      summary: `The app process "${e.name}" exited (code ${e.code}) during the acceptance test: ${excerpt(outputs.find((o) => o.kind === 'start' && o.name === e.name)?.tail ?? '', CRASH_OUTPUT_CHARS)}`,
+      summary: `${CRASH_ISSUE_PREFIX}${e.name}" exited (code ${e.code}) during the acceptance test: ${excerpt(outputs.find((o) => o.kind === 'start' && o.name === e.name)?.tail ?? '', CRASH_OUTPUT_CHARS)}`,
       blocking: true,
       criterionId: null,
     }));
@@ -1397,26 +1424,38 @@ export class TicketWorkflow {
       verdict,
       criteria: data.criteria,
       issues: [...data.issues, ...crashed],
+      crashedProcesses: exited.length,
       screenshots: shots.copied.map((c) => ({ file: c.file, criterionId: c.criterionId, caption: c.caption })),
       screenshotsSkipped: shots.skipped.length,
       derived: !ac.ticket && !ac.parent,
       artifactsDir: dir,
     };
-    if (verdict === 'unverified') {
-      // Kept (never as the ticket's record) so the owner can accept it with RETRY unverified, without a new run.
-      store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, smokeUnverified: record });
-      const why = data.criteria.map((c) => `${c.id}: ${c.evidence}`).join(' | ');
-      throw new PhaseError(
-        excerpt(
-          `The acceptance test could not verify any criterion (${why || 'no criteria returned'}). Prepare what is missing (e.g. data in the development database), then reply RETRY; or, when a browser cannot verify these criteria, check them by hand and reply RETRY ${RETRY_UNVERIFIED_WORD}.`,
-          APP_OUTPUT_EXCERPT_CHARS,
-        ),
-        SMOKE_UNVERIFIED_STEP,
-        { blockNow: true },
-      );
-    }
+    if (verdict === 'unverified') this.blockUnverified(ticket, record);
     store.saveWork(ticket.id, { ...store.get(ticket.id)!.work, smoke: record, smokeUnverified: undefined });
     return record;
+  }
+
+  /**
+   * An unverified result blocks at once with step smoke-unverified. It is kept
+   * in `work.smokeUnverified` (never as the ticket's record; a stored record
+   * being reclassified is moved, not copied) so the owner can accept it with
+   * RETRY unverified, without a new run.
+   */
+  private blockUnverified(ticket: TicketRow, record: SmokeRecord): never {
+    const { store } = this.deps;
+    const work = store.get(ticket.id)!.work;
+    const moved = work.smoke?.head === record.head && work.smoke.n === record.n;
+    store.saveWork(ticket.id, { ...work, ...(moved ? { smoke: undefined } : {}), smokeUnverified: { ...record, verdict: 'unverified' } });
+    const why = record.criteria.map((c) => `${c.id}: ${c.evidence}`).join(' | ');
+    const issues = record.issues.filter((i) => i.blocking).map((i) => i.summary).join(' | ');
+    throw new PhaseError(
+      excerpt(
+        `The acceptance test could not verify any criterion (${why || 'no criteria returned'})${issues ? `; it reported: ${issues}` : ''}. Prepare what is missing (e.g. data in the development database), then reply RETRY; or, when a browser cannot verify these criteria, check them by hand and reply RETRY ${RETRY_UNVERIFIED_WORD}.`,
+        APP_OUTPUT_EXCERPT_CHARS,
+      ),
+      SMOKE_UNVERIFIED_STEP,
+      { blockNow: true },
+    );
   }
 
   /**
